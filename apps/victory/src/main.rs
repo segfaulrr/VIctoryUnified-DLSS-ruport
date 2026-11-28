@@ -15,6 +15,56 @@ mod translate;
 #[cfg(windows)]
 mod warm;
 
+/// Counts the Rust heap's live bytes and their peak for the resident line. Not in diagnostics
+/// builds, where `victory-gpu`'s allocator does the counting.
+#[cfg(not(feature = "diagnostics"))]
+struct Counting;
+
+// SAFETY: every call goes to the system's allocator unchanged; only counters are kept beside it.
+#[cfg(not(feature = "diagnostics"))]
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: the caller's contract, passed on.
+        let at = unsafe { std::alloc::System.alloc(layout) };
+        if !at.is_null() {
+            victory_core::heapcount::grow(layout.size());
+        }
+        at
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: the caller's contract, passed on.
+        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        if !at.is_null() {
+            victory_core::heapcount::grow(layout.size());
+        }
+        at
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
+        victory_core::heapcount::shrink(layout.size());
+        // SAFETY: the caller's contract, passed on.
+        unsafe { std::alloc::System.dealloc(at, layout) };
+    }
+
+    unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        // SAFETY: the caller's contract, passed on.
+        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        if !moved.is_null() {
+            if size > layout.size() {
+                victory_core::heapcount::grow(size - layout.size());
+            } else {
+                victory_core::heapcount::shrink(layout.size() - size);
+            }
+        }
+        moved
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: Counting = Counting;
+
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -192,6 +242,8 @@ struct Cli {
     command: Command,
 }
 
+// Parsed once at start: the size of its largest variant does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
@@ -300,6 +352,11 @@ enum Command {
     Preload {
         /// The title's folder (default: the configured game folder).
         paths: Vec<PathBuf>,
+        /// Threads and processes for each of its steps, to leave the rest of
+        /// the PC free (default: `VICTORY_PRELOAD_JOBS`, else each step's
+        /// own: every core to translate, two thirds of them to make).
+        #[arg(long)]
+        jobs: Option<usize>,
     },
     /// Play: the title with this fork's settings, as a start with no
     /// command at all does (a double click on the program beside the
@@ -322,12 +379,6 @@ enum Command {
     /// does it by itself where it is needed.
     #[cfg(windows)]
     GetD3d12,
-    /// Fetch MFG Unlocker (someone else's mod, github.com/dashdogy/MFG-Unlocker,
-    /// about 5 MB): DLSS frame generation on RTX 20 and 30 cards, which NVIDIA
-    /// does not support. `play` loads it with F1's MFG UNLOCKER on, and fetches
-    /// it by itself then.
-    #[cfg(windows)]
-    GetMfg,
     /// Print the highest shader model the default GPU runs here (`play`
     /// asks it in a process of its own).
     #[cfg(windows)]
@@ -419,8 +470,6 @@ fn main() -> Result<()> {
                 play::preload(&ready.exe);
             }
             victory_core::logging::init("info");
-            // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
-            play::load_mfg();
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
             run::run(&ready.exe, Unimplemented::Trap, false, true, console)
         });
@@ -475,11 +524,18 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
-        Command::Preload { paths } => {
+        Command::Preload { paths, jobs } => {
+            // The launcher and the F1 menu's restart pass it as a switch.
+            let jobs = jobs
+                .or_else(|| std::env::var("VICTORY_PRELOAD_JOBS").ok()?.trim().parse().ok())
+                .filter(|&n| n > 0);
+            if let Some(n) = jobs {
+                println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
+            }
             play::explain_preload();
-            translate::precompile(paths, None)?;
-            warm::run(None, None, false, false, None)?;
-            warm::into_library(None)
+            translate::precompile(paths, jobs)?;
+            warm::run(jobs, None, false, false, None)?;
+            warm::into_library(jobs)
         }
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
@@ -489,8 +545,6 @@ fn main() -> Result<()> {
         Command::GetFsr => play::get_fsr(),
         #[cfg(windows)]
         Command::GetD3d12 => play::get_d3d12(),
-        #[cfg(windows)]
-        Command::GetMfg => play::get_mfg(),
         #[cfg(windows)]
         Command::ShaderModel => {
             let model = victory_hle::streamline::highest_shader_model();
@@ -563,6 +617,20 @@ fn show_config() -> Result<()> {
     Ok(())
 }
 
+/// Paths given on the command line, or the configured game + test titles.
+pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    if !paths.is_empty() {
+        return Ok(paths);
+    }
+    let cfg = victory_core::Config::load()?;
+    let all: Vec<PathBuf> = cfg.game_dir.into_iter().chain(cfg.test_titles).collect();
+    anyhow::ensure!(
+        !all.is_empty(),
+        "no paths given and none configured (see victory.example.toml)"
+    );
+    Ok(all)
+}
+
 #[cfg(test)]
 mod tests {
     /// A D3D12Core.dll's VS_FIXEDFILEINFO: signature, structure version, then
@@ -592,24 +660,10 @@ mod tests {
         let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap();
         if let Ok(dll) = std::fs::read(system.join("System32").join("D3D12Core.dll")) {
             let v = super::exported_sdk_version(&dll).expect("System32's D3D12Core.dll exports D3D12SDKVersion");
-            assert!(v >= 4, "{v}");
-            assert!((4..=614).contains(&super::os_runtime()));
+            // Older Windows runtimes may export versions below 4.
+            assert_eq!(super::os_runtime(), v.min(614));
         }
         assert_eq!(super::exported_sdk_version(&[0u8; 64]), None);
         assert_eq!(super::exported_sdk_version(b"MZ"), None);
     }
-}
-
-/// Paths given on the command line, or the configured game + test titles.
-pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    if !paths.is_empty() {
-        return Ok(paths);
-    }
-    let cfg = victory_core::Config::load()?;
-    let all: Vec<PathBuf> = cfg.game_dir.into_iter().chain(cfg.test_titles).collect();
-    anyhow::ensure!(
-        !all.is_empty(),
-        "no paths given and none configured (see victory.example.toml)"
-    );
-    Ok(all)
 }

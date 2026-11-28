@@ -22,6 +22,7 @@
 //! 18e57db8 found the same).
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -183,11 +184,37 @@ impl Pending {
     }
 
     fn make(&self) {
-        self.made.get_or_init(|| {
+        self.make_with(|| {
             let began = Instant::now();
+            if let Some(prior) = super::known::prepared_for(self, &self.shaders) {
+                let finished_before = prior.made.get().is_some_and(Option::is_some);
+                // This runs on a compilation worker. If both creations meet,
+                // OnceLock elects one builder. A refusal still allows the
+                // actual title object to try its own ordinary creation below.
+                prior.make();
+                if let Some(Some(pipeline)) = prior.made.get() {
+                    tracing::info!(key=self.key(), finished_before, elapsed_us=began.elapsed().as_micros() as u64,
+                        "reused a previously stalled pipeline in the same device");
+                    return Some(pipeline.clone());
+                }
+            }
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
+        });
+    }
+
+    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+        self.made.get_or_init(|| {
+            // A failed translation must complete this queue entry and wake its waiters:
+            // a panic left `made` empty for ever and the worker thread gone with it.
+            match catch_unwind(AssertUnwindSafe(build)) {
+                Ok(pipeline) => pipeline,
+                Err(_) => {
+                    tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
+                    None
+                }
+            }
         });
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -289,6 +316,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
+        if super::known::has_prepared(&p.key) {
+            tracing::info!(key=p.key(), frame=crate::frame::current(), ready=p.made.get().is_some_and(Option::is_some),
+                "title first requested a previously stalled pipeline");
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -314,10 +345,32 @@ pub(crate) fn early(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
+    if let Some(prior) = super::known::prepared_for(p, &p.shaders) {
+        // hand_out calls early before publishing the title object. A recipe
+        // already made on this device needs neither a queue slot nor a wait.
+        if let Some(Some(pipeline)) = prior.made.get() {
+            let began = Instant::now();
+            if p.made.set(Some(pipeline.clone())).is_ok() {
+                tracing::info!(key=p.key(), finished_before=true, elapsed_us=began.elapsed().as_micros() as u64,
+                    "reused a previously stalled pipeline in the same device");
+            }
+        } else {
+            start(p, EARLY);
+        }
+        return;
+    }
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
+}
+
+/// Queue a previously observed recipe on the normal workers. A configuration
+/// with no worker threads leaves loading and on-demand compilation as before.
+pub(super) fn preload(p: &Arc<Pending>) -> bool {
+    if p.shaders.is_empty() || p.left_out.is_some() || !workers() { return false; }
+    start(p, EARLY);
+    true
 }
 
 /// Whether the frame's budget is one for all threads together: a thread
@@ -370,7 +423,15 @@ fn wait(p: &Pending, frame: u64) {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
-    let waited = started.elapsed().min(left);
+    let elapsed = started.elapsed();
+    let waited = elapsed.min(left);
+    if elapsed >= Duration::from_millis(25) {
+        static TRACE: OnceLock<bool> = OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var("VICTORY_PIPELINE_WAIT_TRACE").as_deref() == Ok("1")) {
+            tracing::info!(frame, key=%p.key, screen, elapsed_us=elapsed.as_micros() as u64,
+                budget_us=left.as_micros() as u64, ready=p.made.get().is_some(), "frame waited on a host pipeline");
+        }
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
@@ -645,6 +706,27 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// A panic inside a build must not take the worker thread with it, nor
+    /// leave the queue entry open for ever.
+    #[test]
+    fn a_panicking_pipeline_is_refused_and_the_worker_continues() {
+        let bad = Arc::new(Pending::new(Vec::new(), None));
+        let good = Arc::new(Pending::new(Vec::new(), None));
+        let failed = bad.clone();
+        let next = good.clone();
+        let worker = std::thread::spawn(move || {
+            failed.make_with(|| panic!("synthetic pipeline build panic"));
+            next.make_with(|| None);
+        });
+
+        worker.join().expect("the pipeline worker should survive");
+        assert!(matches!(bad.made.get(), Some(None)));
+        assert!(matches!(good.made.get(), Some(None)));
+
+        bad.make_with(|| panic!("the refused pipeline should stay complete"));
+        assert!(matches!(bad.made.get(), Some(None)));
     }
 
     /// A pipeline left out on purpose (a ray-tracing resolve without the structure builder)

@@ -1,6 +1,6 @@
 //! What goes up to copies in the card's memory goes up as it was when its
 //! submission was prepared (`VICTORY_SEND_OWN`, on by default; `0`: as
-//! before).
+//! before, except that a requested submit pipeline always owns dirty upload bytes).
 //!
 //! The sends were copies out of the copies' CPU sides, which the card makes
 //! when it comes to the submission. By then later submissions are prepared
@@ -32,7 +32,7 @@ const SHORT: usize = 256;
 
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
 fn short(at: usize, len: usize) -> bool {
-    len <= SHORT && at % 4 == 0 && len % 4 == 0
+    len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
 }
 
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
@@ -120,7 +120,11 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let default = if on_card() { 256 } else { 768 };
+        std::env::var("VICTORY_CARD_WINDOW_UPLOAD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default).min(4096) << 20
+    })
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -135,13 +139,15 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
+fn take_spare(size: u64) -> Option<Memory> {
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+    fit.map(|i| spare.swap_remove(i))
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
-    {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
-        if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
-        }
+    if let Some(memory) = take_spare(size) {
+        return Some(memory);
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
@@ -191,6 +197,9 @@ const RUNS_AT_A_TIME: usize = 4096;
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+    if super::card_sync_fast() {
+        return take_fast(host, dirty);
+    }
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
@@ -253,6 +262,177 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     Some(Own { memory, copies })
 }
 
+/// Fast [`take`] for `VICTORY_CARD_SYNC_FAST=1`: classifies dirty ranges in a
+/// single pass, splits copies >= 256 KiB into parallel chunks, and runs both
+/// large-run copies and scatter-pair packing in one `each_under` dispatch.
+fn take_fast(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+    let began = std::time::Instant::now();
+    pass(host)?;
+    let is_short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let mut at = 0u64;
+    let mut copies = Vec::with_capacity(dirty.len());
+    let mut total_words = 0u64;
+    let mut total_move_bytes = 0usize;
+    let mut total_moves = 0usize;
+    for (_, ranges) in dirty {
+        let mut runs = Vec::new();
+        let mut words = 0usize;
+        for &(a, b) in ranges {
+            let len = b - a;
+            if short(a, len) {
+                words += len / 4;
+            } else {
+                runs.push((a, at, len));
+                total_move_bytes += len;
+                at += (len as u64).next_multiple_of(16);
+            }
+        }
+        total_moves += runs.len();
+        total_words += words as u64;
+        copies.push(Copy { runs, pairs: (at, words as u32) });
+        at += (words as u64 * 8).next_multiple_of(16);
+    }
+    if at == 0 {
+        return None;
+    }
+    let memory = memory(host, at)?;
+    const COPY_CHUNK: usize = 256 << 10;
+    let mut move_chunks: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+    let mut cur_chunk: Vec<(usize, usize, usize)> = Vec::new();
+    let mut cur_bytes = 0usize;
+    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+        let from = shadow.card_data() as usize;
+        for &(a, to, n) in &copy.runs {
+            let mut off = 0usize;
+            while off < n {
+                let take = (n - off).min(COPY_CHUNK);
+                if cur_bytes > 0 && cur_bytes + take > COPY_CHUNK {
+                    move_chunks.push(std::mem::take(&mut cur_chunk));
+                    cur_bytes = 0;
+                }
+                cur_chunk.push((from + a + off, memory.data + to as usize + off, take));
+                cur_bytes += take;
+                off += take;
+            }
+        }
+        if copy.pairs.1 > 0 {
+            let mut to = memory.data + copy.pairs.0 as usize;
+            for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+                let words: usize = chunk.iter().filter(|r| is_short(r)).map(|r| (r.1 - r.0) / 4).sum();
+                if words > 0 {
+                    work.push((from, chunk, to));
+                    to += words * 8;
+                }
+            }
+        }
+    }
+    if !cur_chunk.is_empty() {
+        move_chunks.push(cur_chunk);
+    }
+    let n_copy = move_chunks.len();
+    let n_total = n_copy + work.len();
+    if n_total > 1 && (total_move_bytes >= COPY_CHUNK || !work.is_empty()) {
+        crate::land::each_under(n_total, &|i| {
+            if i < n_copy {
+                for &(src, dst, len) in &move_chunks[i] {
+                    // SAFETY: disjoint slices inside `shadow.card_data()` and
+                    // this submission's private `memory`.
+                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+                }
+            } else {
+                let (from, ranges, to) = work[i - n_copy];
+                let mut to = to as *mut [u32; 2];
+                for &(a, b) in ranges.iter().filter(|r| is_short(r)) {
+                    for offset in (a..b).step_by(4) {
+                        // SAFETY: as in `take`.
+                        unsafe {
+                            let word = ((from + offset) as *const u32).read_unaligned();
+                            to.write([offset as u32, word]);
+                            to = to.add(1);
+                        }
+                    }
+                }
+            }
+        });
+    } else {
+        for chunk in &move_chunks {
+            for &(src, dst, len) in chunk {
+                // SAFETY: as above.
+                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+            }
+        }
+        for &(from, ranges, to) in &work {
+            let mut to = to as *mut [u32; 2];
+            for &(a, b) in ranges.iter().filter(|r| is_short(r)) {
+                for offset in (a..b).step_by(4) {
+                    // SAFETY: as above.
+                    unsafe {
+                        let word = ((from + offset) as *const u32).read_unaligned();
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
+                }
+            }
+        }
+    }
+    STATS[0].fetch_add(total_move_bytes as u64, Ordering::Relaxed);
+    STATS[1].fetch_add(total_moves as u64, Ordering::Relaxed);
+    STATS[2].fetch_add(total_words, Ordering::Relaxed);
+    STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    Some(Own { memory, copies })
+}
+
+/// For a requested submit pipeline, a nonempty dirty run must have a private
+/// source even if scatter is off, its PSO is unavailable, or the rounded
+/// arena could not be allocated. The caller has not applied placed copies yet.
+pub(super) fn take_required(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+    if dirty.iter().all(|(_, ranges)| ranges.iter().all(|&(a, b)| a == b)) {
+        return None;
+    }
+    if own()
+        && let Some(taken) = take(host, dirty)
+    {
+        return Some(taken);
+    }
+
+    // Only payload bytes, without 16-byte per-run padding, scatter pairs,
+    // power-of-two rounding or the ordinary 8 MiB minimum.
+    let bytes = dirty.iter().flat_map(|(_, ranges)| ranges).try_fold(0usize, |n, &(a, b)| n.checked_add(b.checked_sub(a)?))
+        .unwrap_or_else(|| fail(format_args!("invalid size for immutable dirty buffer uploads")));
+    let size = bytes as u64;
+    let memory = take_spare(size).unwrap_or_else(|| {
+        let (buffer, data) = host.upload_buffer(size).unwrap_or_else(|| {
+            // Release only already-retired, currently unused allocations, before
+            // the final attempt. No D3D resource is destroyed under the pool lock.
+            let retired = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|e| e.into_inner()));
+            drop(retired);
+            host.upload_buffer(size).unwrap_or_else(|| fail(format_args!("could not allocate {size} bytes for an immutable dirty upload")))
+        });
+        Memory { buffer, data: data as usize, size }
+    });
+
+    let mut at = 0usize;
+    let mut copies = Vec::with_capacity(dirty.len());
+    for (shadow, ranges) in dirty {
+        let mut runs = Vec::with_capacity(ranges.len());
+        for &(a, b) in ranges {
+            if a == b {
+                continue;
+            }
+            let n = b - a;
+            // SAFETY: the dirty intervals are in this shadow and protected
+            // exactly as in take(). Packing them fills this private mapping
+            // once, up to the checked total. No other submission owns it.
+            unsafe { std::ptr::copy_nonoverlapping(shadow.card_data().add(a), (memory.data as *mut u8).add(at), n) };
+            runs.push((a, at as u64, n));
+            at += n;
+        }
+        copies.push(Copy { runs, pairs: (0, 0) });
+    }
+    Some(Own { memory, copies })
+}
+
 impl Own {
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
@@ -266,12 +446,13 @@ impl Own {
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
+        mut final_states: Option<&mut [Option<D3D12_RESOURCE_STATES>]>,
     ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
-        for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+        for (idx, ((shadow, _), copy)) in dirty.iter().zip(&self.copies).enumerate() {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
@@ -289,6 +470,10 @@ impl Own {
                 && (!copy.runs.is_empty() || copy.pairs.1 > 0)
             {
                 last.push(transition(&shadow.buffer, was, read));
+                state = Some(read);
+            }
+            if let Some(out) = final_states.as_deref_mut() {
+                out[idx] = state;
             }
         }
         // SAFETY: the caller's; live objects.
@@ -296,8 +481,8 @@ impl Own {
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
             }
-            if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
+            if self.copies.iter().any(|c| c.pairs.1 > 0)
+                && let Some(pass) = pass(host)
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);

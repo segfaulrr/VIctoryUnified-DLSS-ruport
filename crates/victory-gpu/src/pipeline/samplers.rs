@@ -105,7 +105,7 @@ pub(crate) fn know(samplers: &[StaticSampler]) {
         return;
     }
     // Not `host()`: a translation must not open the device.
-    let Some(host) = crate::host::host_made() else { return };
+    let Some(host) = crate::host::made_host() else { return };
     let supported = aniso_point_mip(&host.device);
     let words: Vec<Words> = samplers.iter().map(|s| words(s, supported)).collect();
     {
@@ -174,9 +174,8 @@ fn open_alone() -> Option<std::fs::File> {
     loop {
         match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(dir.join(FILE)) {
             Ok(file) => return Some(file),
-            Err(e) if began.elapsed() < Duration::from_secs(10) => {
-                // (32: another process has it open.)
-                let _ = e;
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) && began.elapsed() < Duration::from_secs(10) => {
+                // Sharing and lock violations can clear when the other process closes the file.
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
@@ -273,6 +272,10 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
 }
 
 #[cfg(test)]
+#[path = "../../examples/lut3d_probe.rs"]
+mod lut3d_probe;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -283,5 +286,56 @@ mod tests {
         assert_eq!(parse("15 3 3"), None);
         assert_eq!(parse("15 3 3 3 0 1 1 0 0 41400000 7"), None);
         assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    #[ignore = "needs an NVIDIA adapter and the Windows SDK dxc"]
+    fn ordered_lut_survives_process_and_sampler_order_change() {
+        const CHILD: &str = "VICTORY_TEST_LUT_ORDER_DIR";
+        const TEST: &str = "pipeline::samplers::tests::ordered_lut_survives_process_and_sampler_order_change";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            use_folder(dir.into());
+            lut3d_probe::run_probe(
+                |device| {
+                    prime(device);
+                    let made = MADE.lock().unwrap();
+                    assert_eq!(made.as_ref().expect("samplers primed").kept.len(), 3);
+                },
+                true,
+            )
+            .expect("filtered 3D LUT read back from the NVIDIA adapter");
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let list = temp.path().join(FILE);
+        let words = [0, 0x14, 0x15].map(|filter| [filter, 3, 3, 3, 0, 1, 1, 0, 0, 0x4140_0000]);
+        let contents: String = words.iter().map(|w| line(w) + "\n").collect();
+        std::fs::write(&list, &contents).unwrap();
+        let library = temp.path().join("lut.lib");
+        for (mode, shift) in [("LIB66_STORE", "0"), ("LIB66_LOAD", "10"), ("LIB66_LOAD", "19")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", TEST, "--ignored", "--nocapture"])
+                .env(CHILD, temp.path())
+                .env("VICTORY_SAMPLER_ORDER", "1")
+                .env("TMP", temp.path())
+                .env("TEMP", temp.path())
+                .env("SM66", "1")
+                .env_remove("LIB66_LOAD")
+                .env_remove("LIB66_STORE")
+                .env(mode, &library)
+                .env("SHIFT", shift);
+            if mode == "LIB66_LOAD" {
+                child.env("SWAP66", "1");
+            }
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{mode} SHIFT={shift}: {stdout}\n{stderr}");
+            assert!(stdout.contains("SM 6.6 heap-indexed probe"));
+            assert_eq!(stdout.lines().filter(|s| s.contains(" u*33=")).count(), 64);
+            assert_eq!(std::fs::read_to_string(&list).unwrap(), contents);
+            println!("{mode} SHIFT={shift}: 64 filtered RGBA values checked");
+        }
     }
 }

@@ -24,6 +24,31 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// Per-page copy stamps together with the two whole-range stamps (always
+/// locked under `copied`'s mutex).
+#[derive(Clone)]
+struct Copied {
+    pages: Vec<u64>,
+    ranged: [(usize, usize, u64); 2],
+}
+
+impl std::ops::Deref for Copied {
+    type Target = Vec<u64>;
+    fn deref(&self) -> &Vec<u64> {
+        &self.pages
+    }
+}
+
+impl std::ops::DerefMut for Copied {
+    fn deref_mut(&mut self) -> &mut Vec<u64> {
+        &mut self.pages
+    }
+}
+
+fn ranged_in(ranged: &[(usize, usize, u64); 2], from: usize, to: usize) -> u64 {
+    ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -41,18 +66,16 @@ pub(crate) struct Shadow {
     start: u64,
     len: u64,
     /// Per page of title memory from `start`'s on: the write-watch asking
-    /// after which it was last copied (0: never).
-    copied: Mutex<Vec<u64>>,
-    /// Two ranges of title memory taken whole, the last one and the longest,
-    /// and the asking after which each was ([`Shadow::copy_stale`]). A page
-    /// a range holds in part cannot say so in `copied`. Locked inside
-    /// `copied`'s lock.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// after which it was last copied (0: never), plus the two whole-range
+    /// stamps (`ranged`).
+    copied: Mutex<Copied>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
+    /// Lock-free mirror of `!pending.is_empty()`, updated under `pending`'s lock.
+    has_pending: std::sync::atomic::AtomicBool,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -510,11 +533,22 @@ fn window_card_most() -> u64 {
 /// buffers at 2048 ([`default_card_limits_mb`]), moved the reads of the
 /// title's allocator off the bus: the release build's gameplay went from
 /// 3 to 21-25 fps (2026-11-26, log coolfox-20261126-140546).
+/// From 5 GiB on, not 8: an 8 GB card's budget is under 8 GiB (an RTX 4060's
+/// 6,861 MB), so it got none, and every draw read all of the windows over the
+/// bus (from Claude f5ebe8b).
 fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
     match local_vram_budget.map(|b| b >> 20) {
-        Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
+        Some(mb) if mb >= 5 * 1024 => (mb * 9 / 100).min(1024),
         _ => 0,
     }
+}
+
+/// How full the card's memory may be, in tenths of its budget, for a
+/// window to be put there: 8 tenths, 9 on a card whose budget is under
+/// 8 GiB, where textures fill 9 tenths early on and would leave no window
+/// any room.
+fn window_line(budget: u64) -> u64 {
+    if budget >> 20 < 8 * 1024 { budget / 10 * 9 } else { budget / 10 * 8 }
 }
 
 /// Bytes alive of windows' card sides ([`window_card_most`]).
@@ -603,7 +637,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > window_line(budget)
     {
         return None;
     }
@@ -1412,9 +1446,36 @@ fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
         .map(|i| chunk * DIFF_CHUNK + i)
 }
 
+/// Cut backwards to a piece boundary inside the span being scanned. The
+/// first cut of a span that does not start on a piece is the span's start:
+/// subtracting its offset into the piece would run below it (and wrap).
+fn scan_boundary(start: usize, from: usize, at: usize) -> usize {
+    at.saturating_sub((start + at) % PIECE).max(from)
+}
+
 #[cfg(test)]
 mod difference_tests {
-    use super::{first_difference, last_difference};
+    use super::{PIECE, first_difference, last_difference, scan_boundary};
+
+    #[test]
+    fn unaligned_parallel_scan_covers_the_first_piece() {
+        let span = 48 << 20;
+        for start in [0, 1, 31, PIECE - 1] {
+            for from in [0, 1, 31, PIECE - 1, PIECE + 3] {
+                let end = from + span;
+                let cuts = [
+                    scan_boundary(start, from, from),
+                    scan_boundary(start, from, from + span / 3),
+                    scan_boundary(start, from, from + 2 * span / 3),
+                    end,
+                ];
+                assert_eq!(cuts[0], from);
+                assert!(cuts.windows(2).all(|pair| pair[0] < pair[1]));
+                assert_eq!((start + cuts[1]) % PIECE, 0);
+                assert_eq!((start + cuts[2]) % PIECE, 0);
+            }
+        }
+    }
 
     /// The chunk searches agree with a byte-wise scan across chunk boundaries.
     #[test]
@@ -1522,6 +1583,18 @@ pub(crate) fn wide_back() -> bool {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// Whether `VICTORY_WIDE_FAST=1` (or `VICTORY_STACK_ABBA=wave2|wide_fast`):
+/// uses lock-free atomic completion in `wide()`, avoids waking spinning workers
+/// via Condvar, cuts `Instant::elapsed()` QPC spam in `spin()`, and runs
+/// largest buffer spans first alongside textures in `refresh_front`.
+pub(crate) fn wide_fast() -> bool {
+    if let Some(on) = crate::host::stack_abba_override("wide_fast").or_else(|| crate::host::stack_abba_override("wave2")) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_FAST").is_some_and(|v| v == "1"))
+}
+
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
 struct Workers {
@@ -1529,11 +1602,18 @@ struct Workers {
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
+    /// How many workers are currently sleeping on `more` (mutated under `jobs`).
+    sleeping: std::sync::atomic::AtomicUsize,
     /// How many [`Hot`] stand: while one does, an idle helper waits awake
     /// ([`passes_hot_us`]).
     hot: AtomicUsize,
     /// [`now_us`] of the last job begun or ended, or of the last [`hot`].
     busy_at: AtomicU64,
+}
+
+fn wide_spin_us() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
 /// Microseconds since the first call (for [`Workers::busy_at`]).
@@ -1619,8 +1699,7 @@ fn stay_awake(workers: &Workers) -> bool {
 /// most (0, the default: not at all): asleep, a thread is woken in 50 us and
 /// more, 95 times a frame.
 fn spin(there: impl Fn() -> bool) {
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    let most = wide_spin_us();
     if most == 0 {
         return;
     }
@@ -1632,12 +1711,74 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`]: three eighths of the logical processors, 2 to 8
-/// (`VICTORY_WIDE_THREADS=<n>`, 1 to 32, in its place). A quarter of them, 2 to 6, until
-/// 2026-11-27: on 16 logical processors 4 threads; with 8, the opening's cutscenes had 13
-/// seconds of 256 at 40 ms a frame or more in place of 28, and the stretch in which a scene
-/// streams in 38.9 ms a frame in place of 41.6 (runs v5q, v6q; gameplay not measured, the
-/// title's own threads want processors there, hence 6 of 16).
+/// Low-overhead spin (`VICTORY_WIDE_FAST=1`): polls `there()` 32x per
+/// `Instant::elapsed()` check so QPC isn't called millions of times/sec.
+fn spin_fast(there: impl Fn() -> bool) {
+    let most = wide_spin_us();
+    if most == 0 || there() {
+        return;
+    }
+    let began = std::time::Instant::now();
+    loop {
+        for _ in 0..32 {
+            if there() {
+                return;
+            }
+            for _ in 0..8 {
+                std::hint::spin_loop();
+            }
+        }
+        if (began.elapsed().as_micros() as u64) >= most {
+            return;
+        }
+    }
+}
+
+struct WideDone {
+    remaining: std::sync::atomic::AtomicUsize,
+    waiting: std::sync::atomic::AtomicBool,
+    lock: Mutex<()>,
+    cv: std::sync::Condvar,
+}
+
+impl WideDone {
+    fn new(count: usize) -> Self {
+        Self {
+            remaining: std::sync::atomic::AtomicUsize::new(count),
+            waiting: std::sync::atomic::AtomicBool::new(false),
+            lock: Mutex::new(()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn finish(&self) {
+        if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1 && self.waiting.load(Ordering::SeqCst) {
+            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        spin_fast(|| self.remaining.load(Ordering::Acquire) == 0);
+        if self.remaining.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.waiting.store(true, Ordering::SeqCst);
+        while self.remaining.load(Ordering::SeqCst) > 0 {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct FinishGuard(Arc<WideDone>);
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+/// How many threads are kept for [`wide`].
 fn wide_threads() -> usize {
     static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
@@ -1655,6 +1796,7 @@ fn workers() -> &'static Workers {
         jobs: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
         there: std::sync::atomic::AtomicUsize::new(0),
+        sleeping: std::sync::atomic::AtomicUsize::new(0),
         hot: AtomicUsize::new(0),
         busy_at: AtomicU64::new(0),
     });
@@ -1669,7 +1811,11 @@ fn workers() -> &'static Workers {
                     let job = 'found: loop {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
-                        spin(|| workers.there.load(Ordering::Acquire) > 0);
+                        if wide_fast() {
+                            spin_fast(|| workers.there.load(Ordering::Acquire) > 0);
+                        } else {
+                            spin(|| workers.there.load(Ordering::Acquire) > 0);
+                        }
                         // While a submission is prepared: awake until work
                         // comes (`passes_hot_us`).
                         let mut turns = 0u32;
@@ -1690,7 +1836,9 @@ fn workers() -> &'static Workers {
                         if stay_awake(workers) {
                             continue;
                         }
+                        workers.sleeping.fetch_add(1, Ordering::Relaxed);
                         jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                        workers.sleeping.fetch_sub(1, Ordering::Relaxed);
                         if let Some(job) = jobs.pop_front() {
                             workers.there.fetch_sub(1, Ordering::AcqRel);
                             break 'found job;
@@ -1710,7 +1858,7 @@ fn workers() -> &'static Workers {
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
-fn wide(jobs: Vec<Job>) {
+fn wide(mut jobs: Vec<Job>) {
     if jobs.len() < 2 {
         for job in jobs {
             job();
@@ -1719,6 +1867,51 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
+    if wide_fast() {
+        // Run one job directly on the calling thread without pushing/popping
+        // it through the shared queue; track helper completion atomically.
+        let mine = jobs.pop().unwrap();
+        let helper_count = jobs.len();
+        let done = Arc::new(WideDone::new(helper_count));
+        let sleeping = {
+            let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            for job in jobs {
+                let guard = FinishGuard(done.clone());
+                queue.push_back(Box::new(move || {
+                    let _guard = guard;
+                    job();
+                }));
+            }
+            workers.there.fetch_add(helper_count, Ordering::AcqRel);
+            workers.sleeping.load(Ordering::Relaxed)
+        };
+        let to_wake = helper_count.min(wide_threads()).min(sleeping);
+        if to_wake >= wide_threads() {
+            workers.more.notify_all();
+        } else if to_wake > 0 {
+            (0..to_wake).for_each(|_| workers.more.notify_one());
+        }
+        mine();
+        while done.remaining.load(Ordering::Acquire) > 0 {
+            if workers.there.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            let job = {
+                let mut q = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                let job = q.pop_front();
+                if job.is_some() {
+                    workers.there.fetch_sub(1, Ordering::AcqRel);
+                }
+                job
+            };
+            match job {
+                Some(job) => job(),
+                None => break,
+            }
+        }
+        done.wait();
+        return;
+    }
     // Helpers woken: one for each job beyond the one this thread takes
     // first, at most all of them. All were woken for every call (4 for 2
     // jobs), and those that found nothing went back to sleep; a helper busy
@@ -1767,6 +1960,233 @@ fn wide(jobs: Vec<Job>) {
 /// refreshes, the merge of what shaders wrote to card copies).
 pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
+}
+
+/// Adaptive chunk size for [`wide_due_and_spans`] / [`wide_each_chunked`]:
+/// keeps ~8 chunks per worker thread for tight load-balancing on 150–300 span
+/// flushes while still amortizing `watch::journal_read()` up to 8×.
+pub(crate) fn wide_chunk(n: usize) -> usize {
+    let workers = wide_threads() + 1;
+    (n / (workers * 8)).clamp(1, 8)
+}
+
+/// Chunked [`wide_each`]: each worker takes up to `chunk` contiguous indices
+/// per atomic fetch_add, reducing cross-CCD contention on thousands of fast
+/// checks.
+pub(crate) fn wide_each_chunked(n: usize, chunk: usize, work: impl Fn(usize, usize) + Send + Sync + 'static) {
+    let chunk = chunk.max(1);
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let work = Arc::new(work);
+    let threads = (wide_threads() + 1).min(n.div_ceil(chunk));
+    if threads <= 1 {
+        if n > 0 {
+            work(0, n);
+        }
+        return;
+    }
+    let jobs = (0..threads)
+        .map(|_| {
+            let (next, work) = (next.clone(), work.clone());
+            Box::new(move || {
+                loop {
+                    let start = next.fetch_add(chunk, Ordering::Relaxed);
+                    if start >= n {
+                        break;
+                    }
+                    work(start, (start + chunk).min(n));
+                }
+            }) as Job
+        })
+        .collect();
+    wide(jobs);
+}
+
+/// Single [`wide`] dispatch for `refresh_front` (`VICTORY_REFRESH_CHUNKED=1`):
+/// each worker drains slow texture refreshes (`0..n_due`) 1-at-a-time in
+/// parallel, then drains buffer copy spans (`0..n_spans`) in contiguous chunks
+/// of `chunk` so each worker shares one `watch::journal_read()` lock across a
+/// full chunk of `nothing_new_with` checks.
+pub(crate) fn wide_due_and_spans(
+    n_due: usize,
+    n_spans: usize,
+    chunk: usize,
+    due_work: impl Fn(usize) + Send + Sync + 'static,
+    span_work: impl Fn(usize, usize) + Send + Sync + 'static,
+) {
+    let chunk = chunk.max(1);
+    let work_units = n_due + n_spans.div_ceil(chunk);
+    if work_units == 0 {
+        return;
+    }
+    let threads = (wide_threads() + 1).min(work_units);
+    if threads <= 1 {
+        for i in 0..n_due {
+            due_work(i);
+        }
+        if n_spans > 0 {
+            span_work(0, n_spans);
+        }
+        return;
+    }
+    let next_due = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let next_span = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let due_work = Arc::new(due_work);
+    let span_work = Arc::new(span_work);
+    let jobs = (0..threads)
+        .map(|_| {
+            let (next_due, next_span) = (next_due.clone(), next_span.clone());
+            let (due_work, span_work) = (due_work.clone(), span_work.clone());
+            Box::new(move || {
+                loop {
+                    let i = next_due.fetch_add(1, Ordering::Relaxed);
+                    if i >= n_due {
+                        break;
+                    }
+                    due_work(i);
+                }
+                loop {
+                    let start = next_span.fetch_add(chunk, Ordering::Relaxed);
+                    if start >= n_spans {
+                        break;
+                    }
+                    span_work(start, (start + chunk).min(n_spans));
+                }
+            }) as Job
+        })
+        .collect();
+    wide(jobs);
+}
+
+/// LPT (largest-processing-time-first) variant of [`wide_due_and_spans`] for
+/// `VICTORY_WIDE_FAST=1`: drains `due` textures and `n_big` large buffer spans
+/// 1-at-a-time at `t = 0` so big copies never cause a straggler tail, then
+/// drains `n_small` small spans in contiguous chunks of `chunk`.
+#[cfg(test)]
+pub(crate) fn wide_due_big_and_spans(
+    n_due: usize,
+    n_big: usize,
+    n_small: usize,
+    chunk: usize,
+    due_work: impl Fn(usize) + Send + Sync + 'static,
+    big_work: impl Fn(usize) + Send + Sync + 'static,
+    small_work: impl Fn(usize, usize) + Send + Sync + 'static,
+) {
+    let chunk = chunk.max(1);
+    let head = n_due + n_big;
+    let work_units = head + n_small.div_ceil(chunk);
+    if work_units == 0 {
+        return;
+    }
+    let threads = (wide_threads() + 1).min(work_units);
+    if threads <= 1 {
+        for i in 0..n_due {
+            due_work(i);
+        }
+        for i in 0..n_big {
+            big_work(i);
+        }
+        if n_small > 0 {
+            small_work(0, n_small);
+        }
+        return;
+    }
+    let next_head = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let next_small = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let due_work = Arc::new(due_work);
+    let big_work = Arc::new(big_work);
+    let small_work = Arc::new(small_work);
+    let jobs = (0..threads)
+        .map(|_| {
+            let (next_head, next_small) = (next_head.clone(), next_small.clone());
+            let (due_work, big_work, small_work) = (due_work.clone(), big_work.clone(), small_work.clone());
+            Box::new(move || {
+                loop {
+                    let i = next_head.fetch_add(1, Ordering::Relaxed);
+                    if i >= head {
+                        break;
+                    }
+                    if i < n_due {
+                        due_work(i);
+                    } else {
+                        big_work(i - n_due);
+                    }
+                }
+                loop {
+                    let start = next_small.fetch_add(chunk, Ordering::Relaxed);
+                    if start >= n_small {
+                        break;
+                    }
+                    small_work(start, (start + chunk).min(n_small));
+                }
+            }) as Job
+        })
+        .collect();
+    wide(jobs);
+}
+
+#[cfg(test)]
+mod wide_due_and_spans_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn wide_due_and_spans_runs_every_due_and_span_once() {
+        let dues: Arc<Vec<AtomicUsize>> = Arc::new((0..17).map(|_| AtomicUsize::new(0)).collect());
+        let spans: Arc<Vec<AtomicUsize>> = Arc::new((0..1000).map(|_| AtomicUsize::new(0)).collect());
+        let (d, s) = (dues.clone(), spans.clone());
+        super::wide_due_and_spans(
+            17,
+            1000,
+            32,
+            move |i| {
+                d[i].fetch_add(1, Ordering::Relaxed);
+            },
+            move |lo, hi| {
+                for i in lo..hi {
+                    s[i].fetch_add(1, Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(dues.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+        assert!(spans.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+    }
+
+    #[test]
+    fn wide_due_big_and_spans_and_reentrant_wide_complete_once() {
+        let dues: Arc<Vec<AtomicUsize>> = Arc::new((0..11).map(|_| AtomicUsize::new(0)).collect());
+        let bigs: Arc<Vec<AtomicUsize>> = Arc::new((0..7).map(|_| AtomicUsize::new(0)).collect());
+        let smalls: Arc<Vec<AtomicUsize>> = Arc::new((0..250).map(|_| AtomicUsize::new(0)).collect());
+        let nested = Arc::new(AtomicUsize::new(0));
+        let (d, b, s, n) = (dues.clone(), bigs.clone(), smalls.clone(), nested.clone());
+        super::wide_due_big_and_spans(
+            11,
+            7,
+            250,
+            6,
+            move |i| {
+                d[i].fetch_add(1, Ordering::Relaxed);
+            },
+            move |i| {
+                b[i].fetch_add(1, Ordering::Relaxed);
+                if i == 0 {
+                    // Verify recursive wide() inside a wide worker never deadlocks.
+                    let n2 = n.clone();
+                    super::wide_each(12, move |_| {
+                        n2.fetch_add(1, Ordering::Relaxed);
+                    });
+                }
+            },
+            move |lo, hi| {
+                for i in lo..hi {
+                    s[i].fetch_add(1, Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(dues.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+        assert!(bigs.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+        assert!(smalls.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+        assert_eq!(nested.load(Ordering::Relaxed), 12);
+    }
 }
 
 /// Calls `work` with every number under `n`, on the kept threads and on
@@ -2515,7 +2935,7 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
 /// 12 MB this way and finds 80,000 runs.
 fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
-    if at % 4 == 0 && title.len() % 4 == 0 && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
         return unsafe { word_runs_avx2(title, held) };
     }
@@ -3289,6 +3709,11 @@ impl Shadow {
         self.gpu + (address - self.start)
     }
 
+    /// The copy's number (no other copy has had it).
+    pub(crate) fn memlog_id(&self) -> u64 {
+        self.id
+    }
+
     /// The title memory the copy is of: its start and length.
     pub(crate) fn span(&self) -> (u64, u64) {
         (self.start, self.len)
@@ -3376,10 +3801,13 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(vec![0; pages as usize]),
-            ranged: Mutex::default(),
+            copied: Mutex::new(Copied {
+                pages: vec![0; pages as usize],
+                ranged: Default::default(),
+            }),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
+            has_pending: std::sync::atomic::AtomicBool::new(false),
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
@@ -3492,6 +3920,7 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            self.has_pending.store(true, Ordering::Release);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -3516,6 +3945,7 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
+        self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
@@ -3766,7 +4196,7 @@ impl Shadow {
                 return to;
             }
             let at = from + (to - from) / threads * i;
-            (at - (start + at) % PIECE).max(from)
+            scan_boundary(start, from, at)
         };
         let scan = &scan;
         std::thread::scope(|s| {
@@ -3804,6 +4234,9 @@ impl Shadow {
             pending.retain(|r| free.binary_search(r).is_err());
         } else {
             pending.retain(|r| !ranges.contains(r));
+        }
+        if pending.is_empty() {
+            self.has_pending.store(false, Ordering::Release);
         }
         if !pending.is_empty() || self.card.is_some() {
             return;
@@ -4021,20 +4454,27 @@ impl Shadow {
             }
             *runs_left = left.into_inner().max(0) as usize;
             let mut taken = Vec::new();
+            let mut all_runs: Vec<(usize, usize)> = Vec::new();
+            let (mut total_runs, mut total_bytes) = (0u64, 0u64);
             for (i, runs) in done.into_iter().enumerate() {
                 let Some(runs) = runs.into_inner().unwrap_or_else(|e| e.into_inner()) else {
                     continue;
                 };
                 let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
-                MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                MERGED[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                self.card_changed_runs(runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
+                total_runs += runs.len() as u64;
+                total_bytes += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                all_runs.extend(runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
                 // Taken, if the range holds all of the page that is in the
                 // copy; else the rest of it is the refresh's, which notes
                 // only whole pages, and the page is looked at again.
                 if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
                     taken.push(stale[i]);
                 }
+            }
+            if total_runs != 0 {
+                MERGED[1].fetch_add(total_runs, Ordering::Relaxed);
+                MERGED[2].fetch_add(total_bytes, Ordering::Relaxed);
+                self.card_changed_runs(all_runs.into_iter());
             }
             drop(before);
             drop(merging);
@@ -4116,6 +4556,39 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        if !crate::memlog::on() {
+            return self.update_copy(address, len);
+        }
+        let began = std::time::Instant::now();
+        let copied = self.update_copy(address, len);
+        crate::memlog::refreshed(self.id, || self.memlog_info(), self.written(), copied as u64, began.elapsed().as_nanos() as u64);
+        copied
+    }
+
+    /// What `VICTORY_MEMORY_LOG` tells of the copy: where its buffer lies.
+    pub(crate) fn memlog_info(&self) -> crate::memlog::Info {
+        use crate::memlog::Place;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_MEMORY_POOL_L1,
+        };
+        let place = if self.place.is_some() {
+            Place::InPlace
+        } else {
+            let mut props = D3D12_HEAP_PROPERTIES::default();
+            // SAFETY: a live buffer; writes `props`.
+            match unsafe { self.buffer.GetHeapProperties(Some(&mut props), None) } {
+                Ok(()) if props.Type == D3D12_HEAP_TYPE_DEFAULT => Place::Card,
+                Ok(()) if props.Type == D3D12_HEAP_TYPE_GPU_UPLOAD => Place::CardMapped,
+                Ok(()) if props.Type == D3D12_HEAP_TYPE_CUSTOM && props.MemoryPoolPreference == D3D12_MEMORY_POOL_L1 => Place::Card,
+                Ok(()) => Place::Pc,
+                Err(_) => Place::Unknown,
+            }
+        };
+        crate::memlog::Info { start: self.start, len: self.len, place, window: self.window }
+    }
+
+    /// [`Shadow::update`] itself.
+    fn update_copy(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;
@@ -4173,7 +4646,7 @@ impl Shadow {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, ranged_in(&copied.ranged, from, to));
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4183,11 +4656,45 @@ impl Shadow {
         same
     }
 
-    /// The latest asking after which a range that holds `[from, to)` was
-    /// taken whole (0: none is known). The caller holds `copied`'s lock.
-    fn ranged(&self, from: usize, to: usize) -> u64 {
-        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+    /// Like [`Shadow::nothing_new`], reusing a caller-held [`crate::watch::JournalGuard`].
+    /// Uses `try_lock` on `pending`/`copied` to preserve strict lock ordering against
+    /// `JOURNAL.write()`; returns `None` on rare contention so the caller can drop
+    /// the journal guard and fall back to [`Shadow::nothing_new`].
+    pub(crate) fn nothing_new_with(&self, j: &crate::watch::JournalGuard, address: usize, len: usize) -> Option<bool> {
+        if self.place.is_some() {
+            return Some(true);
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return Some(true);
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return Some(false);
+        }
+        if self.has_pending.load(Ordering::Acquire) {
+            let pending = match self.pending.try_lock() {
+                Ok(p) => p,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            };
+            if pending.iter().any(|&(a, e)| a < to && e > from) {
+                return Some(false);
+            }
+        }
+        let copied = match self.copied.try_lock() {
+            Ok(c) => c,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let same = j.nothing_new(from, to, start / PAGE, &copied.pages, ranged_in(&copied.ranged, from, to));
+        #[cfg(feature = "diagnostics")]
+        if same {
+            use crate::copystat::{C, add};
+            add(C::Checked, (to - from) as u64);
+            add(C::Unchanged, (to - from) as u64);
+        }
+        Some(same)
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -4289,7 +4796,7 @@ impl Shadow {
         // of the heap's buffer views alone two ends for each of 4,400
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
-        let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+        let ranged = if crate::watch::light() { ranged_in(&copied.ranged, from, to) } else { 0 };
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
@@ -4335,10 +4842,9 @@ impl Shadow {
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
-            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
+            copied.ranged[0] = (from, to, now);
+            if to - from >= copied.ranged[1].1 - copied.ranged[1].0 {
+                copied.ranged[1] = (from, to, now);
             }
         }
         bytes
@@ -5135,6 +5641,7 @@ mod land_tests {
             return; // no host GPU
         };
         shadow.pending.lock().unwrap().push((title, title + LEN));
+        shadow.has_pending.store(true, Ordering::Release);
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
         let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };
@@ -5165,7 +5672,7 @@ mod land_tests {
             });
             let mut now = vec![0u8; LEN];
             for round in 1..200u32 {
-                for block in (0..BLOCKS).filter(|b| (*b as u32 * 5 + round) % 3 != 0) {
+                for block in (0..BLOCKS).filter(|b| !(*b as u32 * 5 + round).is_multiple_of(3)) {
                     for i in (block * PIECE / 4 + 3..(block + 1) * PIECE / 4).step_by(4) {
                         now[i * 4..i * 4 + 4].copy_from_slice(&(round << 20 | i as u32).to_le_bytes());
                     }
@@ -5976,7 +6483,9 @@ mod window_tests {
     fn window_room_follows_the_budget() {
         const GIB: u64 = 1 << 30;
         assert_eq!(super::default_window_card_mb(None), 0);
-        assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
+        assert_eq!(super::default_window_card_mb(Some(4 * GIB)), 0);
+        assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 552);
+        assert_eq!(super::default_window_card_mb(Some(6861 << 20)), 617);
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
         assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
         assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 1024);

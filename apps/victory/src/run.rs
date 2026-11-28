@@ -103,6 +103,34 @@ fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
 }
 
 #[cfg(windows)]
+fn hang_watch() {
+    let Some(after) = std::env::var("VICTORY_HANG_WATCH_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&s| s > 0)
+    else {
+        return;
+    };
+    let _ = std::thread::Builder::new().name("victory-hang-watch".into()).spawn(move || {
+        let (mut last, mut since, mut dumps) = (0u64, std::time::Instant::now(), 0u32);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let frame = victory_hle::frames_begun();
+            if frame != last {
+                (last, since, dumps) = (frame, std::time::Instant::now(), 0);
+                continue;
+            }
+            if frame == 0 {
+                continue;
+            }
+            let stood = since.elapsed().as_secs();
+            if (dumps == 0 && stood >= after) || (dumps == 1 && stood >= after.saturating_mul(2)) {
+                dumps += 1;
+                eprintln!("VIctory: hang watch: no frame begun for {stood} s (frame {frame}); every thread's stack:");
+                victory_loader::dump_stacks();
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -249,6 +277,14 @@ pub fn run(
     victory_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
+    // The F1 menu's save sharing, and an import it staged put in place before the title runs.
+    if let Some(data) = storage.parent()
+        && let Some(line) = victory_hle::save_share::start(data, title_dir)?
+    {
+        println!("saves          {line}");
+    }
+    hang_watch();
+    victory_hle::memtel::start();
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
     victory_hle::console::set(match console {
         Console::SeriesX => victory_hle::console::Console::SeriesX,
@@ -415,7 +451,7 @@ fn watch(base: usize, size: usize) {
     let rvas: Vec<usize> = list
         .split(',')
         .filter_map(|r| usize::from_str_radix(r.trim().trim_start_matches("0x"), 16).ok())
-        .filter(|&rva| rva + 4 <= size)
+        .filter(|&rva| rva.checked_add(4).is_some_and(|end| end <= size))
         .collect();
     std::thread::spawn(move || {
         let mut seen = vec![None; rvas.len()];

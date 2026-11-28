@@ -30,6 +30,7 @@ use windows::core::PCSTR;
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+use super::make::Pending;
 
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
@@ -54,18 +55,61 @@ struct Book {
 
 static BOOK: OnceLock<Option<Mutex<Book>>> = OnceLock::new();
 
+struct Prepared {
+    entry: Vec<u8>,
+    pending: Arc<Pending>,
+}
+
+// A few pipelines that blocked actual draws. Native objects stay in the same
+// device and process in which they were created, including their root signatures.
+static PREPARED: OnceLock<HashMap<String, Prepared>> = OnceLock::new();
+
+fn key_bytes(key: &str) -> Option<[u8; 16]> {
+    if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let mut id = [0; 16];
+    for (at, value) in id.iter_mut().enumerate() {
+        *value = u8::from_str_radix(key.get(2 * at..2 * at + 2)?, 16).ok()?;
+    }
+    Some(id)
+}
+
+const MAX_PREFETCH_KEYS: usize = 16;
+
+fn requested_keys(value: &str) -> HashSet<[u8; 16]> {
+    let mut keys = HashSet::new();
+    for key in value.split(',').filter_map(|s| key_bytes(s.trim())) {
+        keys.insert(key);
+        if keys.len() == MAX_PREFETCH_KEYS { break; }
+    }
+    keys
+}
+
 fn book() -> Option<&'static Mutex<Book>> {
     BOOK.get_or_init(|| {
-        let dir = super::library::folder().filter(|_| on())?;
-        std::fs::create_dir_all(&dir).ok()?;
+        let dir = super::library::folder()?;
+        let record = on();
+        let mut requested = requested_keys(&std::env::var("VICTORY_PREFETCH_KEYS").unwrap_or_default());
+        if !record && requested.is_empty() { return None; }
+        if record { std::fs::create_dir_all(&dir).ok()?; }
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
-        let ends = [
-            walk_shaders(&dir, |_, hash, _, _| drop(shaders.insert(hash))),
-            walk_pipelines(&dir, |_, bytes| {
-                keys.extend(bytes.first_chunk::<16>().copied());
-            }),
-        ];
+        let mut entries = Vec::new();
+        let pipeline_end = walk_pipelines(&dir, |_, bytes| {
+            if let Some(&id) = bytes.first_chunk::<16>() {
+                if record { keys.insert(id); }
+                if !requested.is_empty() && requested.remove(&id) { entries.push(bytes.to_vec()); }
+            }
+        });
+        let mut offsets = HashMap::new();
+        let shader_end = walk_shaders(&dir, |stage, hash, at, len| {
+            if record { shaders.insert(hash); }
+            if !entries.is_empty() { offsets.insert(hash, (stage, at, len)); }
+        });
+        if !entries.is_empty() {
+            let _ = PREPARED.set(prepare_entries(&dir, entries, &offsets));
+        }
+        if !record { return None; }
+        let ends = [shader_end, pipeline_end];
         for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
             let path = dir.join(file);
             if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
@@ -90,14 +134,27 @@ fn book() -> Option<&'static Mutex<Book>> {
 /// The title created a pipeline.
 pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
     let Some(book) = book() else { return };
-    let mut id = [0u8; 16];
-    for (at, b) in id.iter_mut().enumerate() {
-        *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
-    }
+    let Some(id) = key_bytes(key) else { return };
     let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
     if shaders.is_empty() || !book.keys.insert(id) {
         return;
     }
+    let entry = encode(&id, shaders, graphics, |stage, hash, code| {
+        if book.shaders.insert(hash) {
+            let new = &mut book.new[0];
+            new.push(stage);
+            new.extend(hash);
+            new.extend((code.len() as u32).to_le_bytes());
+            new.extend(code);
+        }
+    });
+    book.new[1].extend((entry.len() as u32).to_le_bytes());
+    book.new[1].extend(entry);
+    book.added += 1;
+}
+
+fn encode(id: &[u8; 16], shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>,
+          mut note_shader: impl FnMut(u8, [u8; 32], &[u8])) -> Vec<u8> {
     let mut entry = id.to_vec();
     entry.push(shaders.len() as u8);
     for s in shaders {
@@ -105,21 +162,13 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
         let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
         entry.push(stage);
         entry.extend(hash);
-        if book.shaders.insert(hash) {
-            let new = &mut book.new[0];
-            new.push(stage);
-            new.extend(hash);
-            new.extend((s.container.len() as u32).to_le_bytes());
-            new.extend(&s.container);
-        }
+        note_shader(stage, hash, &s.container);
     }
     entry.push(u8::from(graphics.is_some()));
     if let Some(g) = graphics {
         g.put(&mut entry);
     }
-    book.new[1].extend((entry.len() as u32).to_le_bytes());
-    book.new[1].extend(entry);
-    book.added += 1;
+    entry
 }
 
 /// Writes what was noted.
@@ -215,6 +264,51 @@ pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
 
+type ShaderOffsets = HashMap<[u8; 32], (u8, u64, u32)>;
+
+fn read_shader(file: &mut std::fs::File, at: u64, len: u32) -> Option<Vec<u8>> {
+    let mut bytes = vec![0; len as usize];
+    file.seek(SeekFrom::Start(at)).ok()?;
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn prepare_entries(dir: &Path, entries: Vec<Vec<u8>>, offsets: &ShaderOffsets) -> HashMap<String, Prepared> {
+    let mut selected = HashMap::new();
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return selected };
+    for entry in entries {
+        let Some(id) = entry.first_chunk::<16>() else { continue };
+        let parsed = parse(&entry, &mut |expected_stage, hash| {
+            let &(stage, at, len) = offsets.get(hash)?;
+            if stage != expected_stage { return None; }
+            let bytes = read_shader(&mut file, at, len)?;
+            (blake3::hash(&bytes).as_bytes() == hash).then_some(bytes)
+        });
+        let Some((shaders, graphics)) = parsed else { continue };
+        // Only intact, round-trippable records can supply native objects.
+        if encode(id, &shaders, graphics.as_deref(), |_, _, _| {}) != entry { continue; }
+        let pending = Arc::new(Pending::new(shaders, graphics));
+        if key_bytes(pending.key()).as_ref() != Some(id) || !super::make::preload(&pending) { continue; }
+        tracing::info!(key=pending.key(), "previously stalled pipeline queued during loading");
+        selected.insert(pending.key().to_owned(), Prepared { entry, pending });
+    }
+    selected
+}
+
+/// Only a byte-identical recipe from this device is eligible. A preload
+/// worker never joins itself, including when it starts before the title.
+pub(super) fn prepared_for(actual: &Pending, shaders: &[Arc<Shader>]) -> Option<&'static Pending> {
+    let prior = PREPARED.get()?.get(actual.key())?;
+    if std::ptr::eq(actual, Arc::as_ptr(&prior.pending)) { return None; }
+    let id = prior.entry.first_chunk::<16>()?;
+    (encode(id, shaders, actual.graphics.as_deref(), |_, _, _| {}) == prior.entry)
+        .then_some(prior.pending.as_ref())
+}
+
+pub(super) fn has_prepared(key: &str) -> bool {
+    PREPARED.get().is_some_and(|map| map.contains_key(key))
+}
+
 /// The translations and the host pipeline library of a run are in the cache
 /// folder `shaders`'s neighbours: what [`make`] makes from now on is stored in
 /// that library (`victory preload`), which the runs load at their start.
@@ -234,7 +328,9 @@ pub fn keep_library() {
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
     let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
+    walk_shaders(dir, |stage, hash, at, len| {
+        places.insert(hash, (stage, at, len));
+    });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
@@ -243,12 +339,9 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             entries.insert(n, bytes.to_vec());
         }
     });
-    let mut read = |hash: &[u8; 32]| {
+    let mut read = |_: u8, hash: &[u8; 32]| {
         let &(_, at, len) = places.get(hash)?;
-        let mut bytes = vec![0; len as usize];
-        file.seek(SeekFrom::Start(at)).ok()?;
-        file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
+        read_shader(&mut file, at, len)
     };
     for n in which {
         let Some(entry) = entries.get(n) else { continue };
@@ -264,7 +357,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],
-    read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+    read: &mut impl FnMut(u8, &[u8; 32]) -> Option<Vec<u8>>,
 ) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
     let mut rest = entry.get(16..)?;
     let (&count, after) = rest.split_first()?;
@@ -275,7 +368,7 @@ fn parse(
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
+        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(head[0], &hash)?));
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {
@@ -432,6 +525,87 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_keys_are_complete_unique_and_bounded() {
+        let key = "ab".repeat(16);
+        assert!(requested_keys(",,no key,+1000000000000000000000000000000,é").is_empty());
+        assert_eq!(requested_keys(&format!("{key}, {}, {key}", key.to_uppercase())).len(), 1);
+        let many = (0..MAX_PREFETCH_KEYS + 4).map(|i| format!("{i:032x}")).collect::<Vec<_>>().join(",");
+        let selected = requested_keys(&many);
+        assert_eq!(selected.len(), MAX_PREFETCH_KEYS);
+        assert!(selected.contains(&[0; 16]));
+        assert!(selected.contains(&key_bytes(&format!("{:032x}", MAX_PREFETCH_KEYS - 1)).unwrap()));
+        assert!(!selected.contains(&key_bytes(&format!("{MAX_PREFETCH_KEYS:032x}")).unwrap()));
+    }
+
+    #[test]
+    fn a_captured_recipe_requires_all_stage_bytes_and_graphics_state() {
+        let key = [3; 16];
+        let shader = super::super::shader("vertex", b"recipe comparison test");
+        let shaders = [shader];
+        let g = GraphicsState::default();
+        let mut saved = Vec::new();
+        let encoded = encode(&key, &shaders, Some(&g), |stage, hash, bytes| {
+            saved.push((stage, hash, bytes.to_vec()));
+        });
+        let (back, graphics) = parse(&encoded, &mut |stage, hash| {
+            saved.iter().find(|(s, h, _)| *s == stage && h == hash).map(|v| v.2.clone())
+        }).unwrap();
+        assert_eq!(encode(&key, &back, graphics.as_deref(), |_, _, _| {}), encoded);
+        let mut changed = graphics.unwrap();
+        changed.sample_mask ^= 1;
+        assert_ne!(encode(&key, &back, Some(&changed), |_, _, _| {}), encoded);
+        assert_ne!(encode(&key, &back, None, |_, _, _| {}), encoded);
+        assert!(parse(&encoded, &mut |_, _| None).is_none());
+    }
+
+    /// Run in a fresh process with a private book containing only the chosen
+    /// captured recipes. No game data or device-dependent artifacts are checked in.
+    #[test]
+    #[ignore = "needs a private captured pipeline book and an appropriate native adapter"]
+    fn live_requests_share_the_prepared_pso_and_root_signature() {
+        use windows::core::Interface;
+        let dir = PathBuf::from(std::env::var_os("VICTORY_TEST_PIPELINE_BOOK").expect("private capture"));
+        assert!(!on(), "the native test keeps its input book read-only");
+        super::super::library::use_pipeline_cache(dir.clone());
+        if let Some(path) = std::env::var_os("VICTORY_TEST_SHADER_CACHE") { use_translations(path.into()); }
+        assert!(crate::host::host().is_some());
+        assert!(book().is_none());
+        let ready = PREPARED.get().expect("a captured recipe was queued");
+        assert_eq!(ready.len(), requested_keys(&std::env::var("VICTORY_PREFETCH_KEYS").unwrap()).len());
+        assert!(!ready.is_empty());
+        let mut offsets = HashMap::new();
+        walk_shaders(&dir, |stage, hash, at, len| { offsets.insert(hash, (stage, at, len)); });
+        let mut file = std::fs::File::open(dir.join(SHADERS)).unwrap();
+        for prior in ready.values() {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let (shaders, g) = parse(&prior.entry, &mut |stage, hash| {
+                    let &(stored, at, len) = offsets.get(hash)?;
+                    assert_eq!(stage, stored);
+                    read_shader(&mut file, at, len)
+                }).unwrap();
+                let actual = Pending::new(shaders.clone(), g);
+                assert!(std::ptr::eq(prepared_for(&actual, &shaders).unwrap(), &*prior.pending));
+                assert!(prepared_for(&prior.pending, &shaders).is_none());
+                requests.push(Arc::new(actual));
+            }
+            std::thread::scope(|scope| {
+                for request in &requests[..2] {
+                    scope.spawn(move || assert!(super::super::make::now(request)));
+                }
+            });
+            let native = super::super::make::ready(&prior.pending).unwrap();
+            // The title also hands out a fresh object after the preload finished.
+            super::super::make::early(&requests[2]);
+            for request in requests {
+                let live = super::super::make::ready(&request).unwrap();
+                assert_eq!(live.pso.as_raw(), native.pso.as_raw());
+                assert_eq!(live.root.as_raw(), native.root.as_raw());
+            }
+        }
+    }
 
     #[test]
     fn a_state_comes_back_as_it_was() {

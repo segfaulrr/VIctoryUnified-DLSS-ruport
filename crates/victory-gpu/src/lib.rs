@@ -73,6 +73,7 @@ pub mod replay;
 #[cfg(windows)]
 mod residency;
 pub mod resource;
+pub mod save_share;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;
@@ -82,6 +83,10 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
+#[cfg(windows)]
+mod memlog;
+#[cfg(windows)]
+mod selfprof;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
@@ -96,6 +101,12 @@ mod ab;
 mod tdr;
 #[cfg(windows)]
 mod texture;
+#[cfg(windows)]
+mod detile;
+#[cfg(windows)]
+mod feedback;
+#[cfg(windows)]
+pub mod memtel;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
@@ -108,6 +119,8 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use host::on_menu_restart;
 /// Reserves the address space for memory shaders read by address; call it
 /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
 #[cfg(windows)]

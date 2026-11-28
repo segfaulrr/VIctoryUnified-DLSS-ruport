@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+pub(crate) mod placed_lookup;
+pub(crate) mod view_lookup;
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
@@ -894,6 +896,72 @@ pub(crate) fn constant_slot(
     }
 }
 
+/// Batched [`constant_slot`] taking [`SHADER_HEAPS`] read lock once for all
+/// slots in a worker partition and caching the resolved heap pointer.
+#[cfg(windows)]
+pub(crate) fn constant_slots_batch(
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    slots: impl Iterator<Item = (usize, u32, u64, u32)>,
+) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cached_heap: usize = 0;
+    let mut cached_host = None;
+    for (heap, index, gpu, size) in slots {
+        let host = if heap == cached_heap {
+            cached_host
+        } else {
+            cached_heap = heap;
+            cached_host = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                // SAFETY: registered heaps are live while `heaps` read lock is held.
+                unsafe { &*(heap as *const Heap) }.host.get().and_then(|o| o.as_ref())
+            } else {
+                None
+            };
+            cached_host
+        };
+        if let Some(host) = host {
+            host.constant_at(index, buffer, gpu, size);
+        }
+    }
+}
+
+/// Fast batched [`constant_slot`] for `VICTORY_CARD_STEPS_FAST=1`: holds
+/// [`SHADER_HEAPS`] read lock once, reuses `base_gpu`, and deduplicates/batches
+/// retired resources per worker so the global `RETIRED` lock is taken once.
+#[cfg(windows)]
+pub(crate) fn constant_slots_batch_fast(
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    base_gpu: u64,
+    slots: impl Iterator<Item = (usize, u32, u64, u32)>,
+) {
+    static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+    let mut retired: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = Vec::new();
+    {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        let mut cached_heap: usize = 0;
+        let mut cached_host = None;
+        for (heap, index, gpu, size) in slots {
+            let host = if heap == cached_heap {
+                cached_host
+            } else {
+                cached_heap = heap;
+                cached_host = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                    // SAFETY: registered heaps are live while `heaps` read lock is held.
+                    unsafe { &*(heap as *const Heap) }.host.get().and_then(|o| o.as_ref())
+                } else {
+                    None
+                };
+                cached_host
+            };
+            if let Some(host) = host {
+                host.constant_at_batched(index, buffer, base_gpu, gpu, size, holds, &mut retired);
+            }
+        }
+    }
+    crate::host::retire_resources_batch(retired);
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
@@ -1268,6 +1336,7 @@ impl Views {
     }
 
     /// The view of placed memory [`placed_words`] named.
+    #[allow(dead_code)]
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
         let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
@@ -1317,6 +1386,7 @@ impl Views {
             return;
         }
         self.index.remove(&view);
+        view_lookup::replacing(i);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
     }
@@ -1327,6 +1397,7 @@ impl Views {
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
+                        view_lookup::replacing(i);
                         self.list[i as usize].0 = view.clone();
                         i
                     }
@@ -1362,9 +1433,7 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
-                    if let Some(shape) = shape {
+                    if let Some(shape) = placed_lookup::number(&shape) {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
                     }
@@ -1574,9 +1643,11 @@ pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
-) -> (std::collections::HashMap<usize, Vec<(usize, u32)>>, u64, u64) {
+    fb_cutoff: Option<u64>,
+    fb_old: &std::collections::HashSet<usize>,
+) -> (std::collections::HashMap<usize, Vec<(usize, u32, bool)>>, u64, u64) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
-    let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32)>> = std::collections::HashMap::new();
+    let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32, bool)>> = std::collections::HashMap::new();
     let mut blocked = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
     {
@@ -1587,12 +1658,13 @@ pub(crate) fn evictable_slots(
             let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
                 continue;
             };
-            for (index, raw, ok, lately) in host.slots_showing(&set, frame, cutoff) {
+            for (index, raw, ok, lately, bindless) in host.slots_showing(&set, frame, cutoff, fb_cutoff) {
+                let ok = ok && (!bindless || fb_old.contains(&raw));
                 if lately {
                     seen.insert(raw);
                 }
                 if ok {
-                    by_texture.entry(raw).or_default().push((at, index));
+                    by_texture.entry(raw).or_default().push((at, index, bindless));
                 } else {
                     blocked.insert(raw);
                 }
@@ -1613,9 +1685,9 @@ pub(crate) fn evictable_slots(
 /// ([`make_waiting`]) or after the draw that reads them through a table.
 /// Returns how many were made. Called before the host copy is let go.
 #[cfg(windows)]
-pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
+pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 {
     let mut n = 0;
-    for &(at, index) in slots {
+    for &(at, index, bindless) in slots {
         // (The heap stays while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
         if !heaps.iter().any(|&(_, _, h)| h == at) {
@@ -1626,7 +1698,7 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
         let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
             continue;
         };
-        if host.texture_slot_evicted(index) {
+        if host.texture_slot_evicted(index, bindless) {
             drop(heaps);
             let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
             let handles = waiting.entry(resource).or_default();
@@ -1638,6 +1710,26 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
     }
     n
 }
+
+#[cfg(windows)]
+pub(crate) fn unpark_seen(seen: &[u32]) -> u64 {
+    let frame = crate::frame::current();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps.iter().filter_map(|&(_, _, at)| {
+        // Registered heaps live until this read guard is released.
+        unsafe { &*(at as *const Heap) }.host.get()?.as_ref().map(|h| h.unpark_seen(seen, frame))
+    }).sum()
+}
+
+#[cfg(windows)]
+pub(crate) fn parked_slots() -> u64 {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps.iter().filter_map(|&(_, _, at)| {
+        // The read guard keeps registered heaps alive.
+        unsafe { &*(at as *const Heap) }.host.get()?.as_ref().map(|h| h.parked())
+    }).sum()
+}
+
 
 fn record(handle: u64, view: View) {
     if handle == 0 {
@@ -1669,6 +1761,7 @@ pub(crate) fn forget(resource: usize) {
             continue;
         }
         views.index.remove(&view);
+        view_lookup::replacing(i);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         // The view's other resource (a counter) keeps a stale entry, which
@@ -1681,13 +1774,23 @@ pub(crate) fn forget(resource: usize) {
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
+        0 if view_lookup::enabled() => view_lookup::lookup(i, generation),
         0 => {
             let views = views_read();
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => {
+            let packed = payload(i, generation);
+            let address = packed & ((1 << PLACED_ADDRESS_BITS) - 1);
+            let (unordered, resource, rest) = placed_lookup::shape((packed >> PLACED_ADDRESS_BITS) as u32)?;
+            let mut desc = [0u32; 16];
+            desc[..10].copy_from_slice(&rest[..10]);
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            desc[12..].copy_from_slice(&rest[10..]);
+            Some(View::Placed(unordered, resource, desc))
+        }
         _ => None,
     }
 }
@@ -1751,6 +1854,56 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// Copy only the fields of a placed resource description. Padding can differ
+/// between two views of the same texture and the caller may leave it unwritten.
+fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
+    if desc.is_null() {
+        return None;
+    }
+    let src = desc.cast::<u32>();
+    let mut fields = [0; 14];
+    // SAFETY: the caller supplies a 56-byte ResourceDesc, possibly unaligned.
+    // Dimension occupies word 0. Alignment through Flags occupy words 2..13.
+    unsafe {
+        fields[0] = src.read_unaligned();
+        fields[2..13].copy_from_slice(&src.add(2).cast::<[u32; 11]>().read_unaligned());
+    }
+    Some(fields)
+}
+
+/// The words of a placed view's description with those its kind does not
+/// use set to zero. The first ten words are the PC's view description: for a
+/// shader resource view, the format, the dimension, the component mapping,
+/// a word of padding (the union that follows starts on 8 bytes) and the
+/// union's six words; for an unordered access view, the format, the
+/// dimension and the union's eight words. Each dimension uses only the head
+/// of the union, and the title leaves the rest unwritten: run vt-shapes saw
+/// 131,392 values in word 3 and 36,413 in word 9 of a million shapes, each
+/// a new shape for the same view. Words 10 and on (the address and the
+/// console's own fields) are kept; an unknown dimension keeps all.
+fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16]> {
+    let mut d = words(desc)?;
+    // Words of the union each dimension uses (D3D12_BUFFER_SRV and the like).
+    let (start, used) = if unordered {
+        // D3D12_UAV_DIMENSION: buffer, 1D, 1D array, 2D, 2D array, 2D MS,
+        // 2D MS array, 3D.
+        const USED: [usize; 9] = [0, 7, 1, 3, 2, 4, 0, 2, 3];
+        (2, USED.get(d[1] as usize).copied())
+    } else {
+        // D3D12_SRV_DIMENSION: buffer, 1D, 1D array, 2D, 2D array, 2D MS,
+        // 2D MS array, 3D, cube, cube array, acceleration structure.
+        const USED: [usize; 12] = [0, 5, 3, 5, 4, 6, 0, 2, 3, 3, 5, 2];
+        (4, USED.get(d[1] as usize).copied())
+    };
+    if let Some(used) = used.filter(|_| d[1] != 0) {
+        if !unordered {
+            d[3] = 0;
+        }
+        d[start + used..10].fill(0);
+    }
+    Some(d)
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -1760,7 +1913,7 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(resource), Some(desc)) = (placed_resource_words(resource), placed_view_words(desc, false)) {
         let (resource, desc) = normal_placed(false, resource, desc);
         record(handle, View::Placed(false, resource, desc));
     }
@@ -1772,7 +1925,7 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(resource), Some(desc)) = (placed_resource_words(resource), placed_view_words(desc, true)) {
         let (resource, desc) = normal_placed(true, resource, desc);
         record(handle, View::Placed(true, resource, desc));
     }

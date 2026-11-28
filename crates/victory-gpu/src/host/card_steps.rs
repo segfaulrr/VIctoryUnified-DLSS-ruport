@@ -7,6 +7,46 @@ use std::sync::Arc;
 use super::*;
 use crate::shadow::Shadow;
 
+static STEPS_FAST_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn steps_fast_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_CARD_STEPS_FAST")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "1" | "on" | "true" => 1,
+            "abba" | "compare" => 2,
+            _ => 0,
+        };
+        STEPS_FAST_ACTIVE.store(mode == 1, Ordering::Relaxed);
+        mode
+    })
+}
+
+/// Whether `VICTORY_CARD_STEPS_FAST` is active (`0` off, `1` on, `abba` in-run ABBA):
+/// decouples `card_steps` fast fill/slot paths from `VICTORY_REFRESH_FAST`,
+/// skips `Does::Refresh` & `Box<dyn Iterator>` on fill-only submissions,
+/// matches `each_under` partitions to `under_threads()`, pre-buckets slots,
+/// passes precomputed `base_gpu`, and batches/deduplicates `retire_resource`.
+fn steps_fast() -> bool {
+    if let Some(on) = super::stack_abba_override("steps") {
+        return on;
+    }
+    let _ = steps_fast_mode();
+    STEPS_FAST_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub(super) fn report_abba(draws: f64, fps: f64, submit_ms: f64, card_steps_ms: f64, card_sync_ms: f64) {
+    if steps_fast_mode() != 2 {
+        return;
+    }
+    super::advance_card_abba("card_steps_fast", &STEPS_FAST_ACTIVE, draws, fps, submit_ms, card_steps_ms, card_sync_ms);
+}
+
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
 /// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
 /// title's buffer copies (`Step::Copy`) too, with the steps of the same
@@ -465,23 +505,121 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
-            let (j, at): (usize, u32) = out[k];
-            let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
-            };
-            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
-                level = at + 1;
-            }
-        }
         if writes {
+            for &(j, at) in &out {
+                let Some((jr, jw)) = reads_writes(&does[j]) else {
+                    continue;
+                };
+                if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+                    level = at + 1;
+                }
+            }
             copies.push(out.len());
+        } else {
+            for &k in &copies {
+                let (j, at) = out[k];
+                let Some((jr, jw)) = reads_writes(&does[j]) else {
+                    continue;
+                };
+                if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+                    level = at + 1;
+                }
+            }
         }
         out.push((i, level));
     }
     Ok(out)
+}
+
+/// Fast [`plan`] path when `VICTORY_CARD_STEPS_FAST=1`: when no `Does::Copy` is
+/// `asked` and no asked `Does::Fill` reads bytes written by an unasked copy
+/// (incorporating ChatGPT's `FILL_PLAN` proof), `written` and `behind` stay
+/// empty and every asked fill stays on level 0, avoiding multi-pass scans.
+fn plan_fast(
+    does: &[Does],
+    stage: u32,
+    by_order: bool,
+    behind: &mut Option<(usize, usize)>,
+    has_copy: bool,
+    has_placed: bool,
+) -> Result<Vec<(usize, u32)>, &'static str> {
+    let mut order: Vec<usize> = Vec::new();
+    let mut reads: Vec<(usize, usize)> = Vec::new();
+    let mut copy_writes: Vec<(usize, usize)> = Vec::new();
+    let mut bad_fill = false;
+    let mut need_full = false;
+    let need_reads = has_copy || has_placed;
+    for (i, d) in does.iter().enumerate() {
+        match *d {
+            Does::Run => return Err("a step of ours runs"),
+            Does::Read { asked: true, .. } => return Err("a texture reads it"),
+            Does::Copy { asked: true, .. } => need_full = true,
+            Does::Copy { dst, len, asked: false, .. } => {
+                // Zero-width copies have boundary semantics in the full planner.
+                if len == 0 {
+                    need_full = true;
+                } else {
+                    copy_writes.push((dst, dst + len));
+                }
+            }
+            Does::Fill { asked: true, to: false, .. } => bad_fill = true,
+            Does::Fill { src, len, asked: true, to: true } => {
+                order.push(i);
+                if need_reads {
+                    reads.push((src, src + len));
+                }
+            }
+            _ => {}
+        }
+    }
+    if need_full {
+        return plan(does, stage, by_order, behind);
+    }
+    if bad_fill {
+        return Err("a fill of memory the card cannot be given the bytes of");
+    }
+    if order.len() > MOST {
+        return Err("too many steps depend on it");
+    }
+    if !copy_writes.is_empty() && !order.is_empty() {
+        let mut written = Vec::new();
+        join_ranges(&mut written, copy_writes);
+        if reads.iter().any(|&r| touched(&written, r)) {
+            return plan(does, stage, by_order, behind);
+        }
+    }
+    if has_placed && !order.is_empty() {
+        let mut read = Vec::new();
+        join_ranges(&mut read, reads);
+        for (p, d) in does.iter().enumerate() {
+            if let Does::Placed { dst, src: _, len } = *d
+                && touched(&read, (dst, dst + len))
+            {
+                let to = (dst, dst + len);
+                let found = order.iter().copied().find(|&i| {
+                    i > p
+                        && matches!(does[i], Does::Fill { src, len, .. } if meet((src, src + len), to))
+                });
+                *behind = found.map(|i| (p, i));
+                if !by_order || found.is_some() {
+                    return Err(BEHIND_PLACED);
+                }
+            }
+        }
+    }
+    Ok(order.into_iter().map(|i| (i, 0u32)).collect())
+}
+
+/// Whether any `Step::Refresh` in `runs` brings a host copy other than
+/// `shadow` up to date in `[from, to)`. Used only when `VICTORY_CARD_STEPS_FAST=1`
+/// and a `Does::Copy` is actually present.
+fn elsewhere_runs(runs: &[&HostList], shadow: usize, from: usize, to: usize) -> bool {
+    runs.iter().any(|list| {
+        list.deferred().copies.iter().any(|step| match step {
+            Step::Refresh(s, at, len) => Arc::as_ptr(s) as usize != shadow && meet((*at, *at + *len), (from, to)),
+            _ => false,
+        })
+    })
 }
 
 /// Whether a refresh of `does` brings a host copy other than `shadow` up to
@@ -518,13 +656,15 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
+fn does_of(written: &[(usize, usize)], runs: &[&HostList], keep_fills: bool) -> (Vec<Does>, Vec<(usize, usize)>, Vec<Option<FillTo>>) {
     let mut does = Vec::new();
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
     let mut steps = Vec::new();
+    let mut fills = Vec::new();
     for list in runs {
         for (i, step) in list.deferred().copies.iter().enumerate() {
+            let mut fill = None;
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
@@ -532,13 +672,18 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     len,
                     asked: copy_blocked(written, dst, src, len).is_some(),
                 },
-                Step::Fill(_, src, len, to) => Does::Fill {
-                    src: *src,
-                    len: *len,
-                    asked: read_blocked(written, *src, *len),
-                    to: to.is_some(),
-                },
-                Step::Texture(staging) => {
+                Step::Fill(_, src, len, to) => {
+                    if keep_fills {
+                        fill = to.clone();
+                    }
+                    Does::Fill {
+                        src: *src,
+                        len: *len,
+                        asked: read_blocked(written, *src, *len),
+                        to: to.is_some(),
+                    }
+                }
+                Step::Texture(staging) | Step::GpuTexture(staging, _) => {
                     let (at, len) = staging.memory();
                     Does::Read {
                         from: at,
@@ -562,9 +707,79 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+            if keep_fills {
+                fills.push(fill);
+            }
         }
     }
-    (does, steps)
+    (does, steps, fills)
+}
+
+/// Fast [`does_of`] for `VICTORY_CARD_STEPS_FAST=1`: omits `Step::Refresh`
+/// (checked on demand via [`elsewhere_runs`] only if a `Step::Copy` exists),
+/// tracks `has_copy` / `has_placed`, and clones `FillTo` only for `asked`
+/// fills (or once a copy is seen).
+fn does_of_fast(
+    written: &[(usize, usize)],
+    runs: &[&HostList],
+) -> (Vec<Does>, Vec<(usize, usize)>, Vec<Option<FillTo>>, bool, bool) {
+    let mut does = Vec::new();
+    let mut steps = Vec::new();
+    let mut fills = Vec::new();
+    let mut has_copy = false;
+    let mut has_placed = false;
+    for list in runs {
+        let list_addr = std::ptr::from_ref::<HostList>(list) as usize;
+        for (i, step) in list.deferred().copies.iter().enumerate() {
+            let mut fill = None;
+            does.push(match step {
+                &Step::Copy(dst, src, len) => {
+                    has_copy = true;
+                    Does::Copy {
+                        dst,
+                        src,
+                        len,
+                        asked: copy_blocked(written, dst, src, len).is_some(),
+                    }
+                }
+                Step::Fill(_, src, len, to) => {
+                    let asked = read_blocked(written, *src, *len);
+                    if asked || has_copy {
+                        fill = to.clone();
+                    }
+                    Does::Fill {
+                        src: *src,
+                        len: *len,
+                        asked,
+                        to: to.is_some(),
+                    }
+                }
+                Step::Texture(staging) | Step::GpuTexture(staging, _) => {
+                    let (at, len) = staging.memory();
+                    Does::Read {
+                        from: at,
+                        to: at + len,
+                        asked: touches(written, at, at + len),
+                    }
+                }
+                &Step::Plane((at, len), _) => Does::Read {
+                    from: at,
+                    to: at.saturating_add(len),
+                    asked: touches(written, at, at.saturating_add(len)),
+                },
+                &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
+                Step::Run(_) => Does::Run,
+                Step::Placed(p) => {
+                    has_placed = true;
+                    Does::Placed { dst: p.dst, src: p.src, len: p.len }
+                }
+                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => continue,
+            });
+            steps.push((list_addr, i));
+            fills.push(fill);
+        }
+    }
+    (does, steps, fills, has_copy, has_placed)
 }
 
 /// With flights in the air: before which of `runs` the submission is cut so
@@ -582,7 +797,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs);
+    let (does, steps, _) = does_of(&written, runs, false);
     let mut behind = None;
     if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
         return None;
@@ -795,12 +1010,21 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let (mut does, steps) = does_of(written, runs);
-        let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
-        if by_source && placed_read_on_cpu(&does, written) {
-            return Err(PLACED_READER);
-        }
-        let chosen = plan(&does, stage(), placed_order() || by_source, &mut None)?;
+        let fast = super::refresh_fast::active();
+        let fast_steps = steps_fast() && !placed_reads();
+        let (does, steps, mut fills, chosen) = if fast_steps {
+            let (does, steps, fills, has_copy, has_placed) = does_of_fast(written, runs);
+            let chosen = plan_fast(&does, stage(), placed_order(), &mut None, has_copy, has_placed)?;
+            (does, steps, fills, chosen)
+        } else {
+            let (mut does, steps, fills) = does_of(written, runs, fast);
+            let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
+            if by_source && placed_read_on_cpu(&does, written) {
+                return Err(PLACED_READER);
+            }
+            let chosen = plan(&does, stage(), placed_order() || by_source, &mut None)?;
+            (does, steps, fills, chosen)
+        };
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -860,7 +1084,12 @@ impl Host {
             let to = match does[i] {
                 Does::Copy { .. } => {
                     let to = holder(&writers, dst, dst + len)?;
-                    if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
+                    let conflict = if fast_steps {
+                        elsewhere_runs(runs, Arc::as_ptr(&to) as usize, dst, dst + len)
+                    } else {
+                        elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len)
+                    };
+                    if conflict {
                         return Err("another host copy of what it writes is read");
                     }
                     if !mapped(dst, dst + len, &mut room) {
@@ -877,11 +1106,20 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
-                    Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
-                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
-                    None => continue,
-                },
+                _ => {
+                    let target = if fast_steps {
+                        fills[i].take().or_else(|| fill_to(runs, steps[i]))
+                    } else if fast {
+                        fills[i].take()
+                    } else {
+                        fill_to(runs, steps[i])
+                    };
+                    match target {
+                        Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
+                        Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
+                        None => continue,
+                    }
+                }
             };
             ops.push(Op {
                 from: (from, src),
@@ -948,17 +1186,58 @@ impl Host {
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order.)
-        let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
-            for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+        if fast_steps {
+            let workers = crate::land::under_threads();
+            let parts = if ops.len() < 128 { 1 } else { workers.min(ops.len().div_ceil(128)) };
+            if parts <= 1 {
+                let slots = ops.iter().filter_map(|op| match &op.to {
+                    To::Slot(heap, index) => Some((*heap, *index, gpu + op.at, op.len as u32)),
+                    _ => None,
+                });
+                crate::descriptor::constant_slots_batch_fast(&own.between, gpu, slots);
+            } else {
+                let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> =
+                    (0..parts).map(|_| Vec::with_capacity(ops.len() / parts + 16)).collect();
+                for op in &ops {
+                    if let To::Slot(heap, index) = &op.to {
+                        buckets[*index as usize / 4 % parts].push((*heap, *index, gpu + op.at, op.len as u32));
+                    }
                 }
+                crate::land::each_under(parts, &|part| {
+                    let bucket = &buckets[part];
+                    if !bucket.is_empty() {
+                        crate::descriptor::constant_slots_batch_fast(&own.between, gpu, bucket.iter().copied());
+                    }
+                });
             }
-        });
+        } else {
+            let parts = if ops.len() < 256 { 1 } else { 8 };
+            if fast {
+                crate::land::each_under(parts, &|part| {
+                    let slots = ops.iter().filter_map(|op| {
+                        if let To::Slot(heap, index) = &op.to
+                            && *index as usize / 4 % parts == part
+                        {
+                            Some((*heap, *index, gpu + op.at, op.len as u32))
+                        } else {
+                            None
+                        }
+                    });
+                    crate::descriptor::constant_slots_batch(&own.between, slots);
+                });
+            } else {
+                crate::land::each_under(parts, &|part| {
+                    for op in &ops {
+                        if let To::Slot(heap, index) = &op.to
+                            && *index as usize / 4 % parts == part
+                        {
+                            // (A heap that is gone: nothing can read the slot.)
+                            crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                        }
+                    }
+                });
+            }
+        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -1167,6 +1446,74 @@ mod tests {
         assert_eq!(behind(&[placed, copy(3000, 5000, 8, true)]), Some((0, 1)));
         assert_eq!(behind(&[copy(2060, 5000, 8, true), placed]), None);
         assert_eq!(behind(&[placed, copy(2060, 5000, 8, true)]), Some((0, 1)));
+    }
+
+    #[test]
+    fn plan_fast_matches_plan_on_fill_only_and_placed_cases() {
+        let placed = Does::Placed { dst: 2000, src: 3000, len: 64 };
+        let cases: &[&[Does]] = &[
+            &[fill(100, 64, false), fill(200, 64, true), fill(300, 32, true)],
+            &[fill(100, 64, false)],
+            &[fill(2032, 64, true), placed],
+            &[placed, fill(2032, 64, true)],
+            &[placed, fill(5000, 64, true)],
+            &[fill(2000, 8, true), placed, fill(2000, 8, true)],
+            &[fill(100, 64, true), Does::Run],
+            &[fill(100, 64, true), Does::Read { from: 0, to: 64, asked: true }],
+            &[fill(100, 64, true), Does::Fill { src: 400, len: 32, asked: true, to: false }],
+            &[Does::Fill { src: 400, len: 32, asked: true, to: false }, Does::Run],
+            &[copy(1000, 5000, 100, true), fill(1050, 16, false)],
+            // Independent unasked copy + asked fills (FILL_PLAN fast path).
+            &[copy(8000, 9000, 128, false), fill(200, 64, true), fill(300, 32, true)],
+            &[copy(8000, 9000, 128, false), fill(2032, 64, true), placed],
+            &[copy(8000, 9000, 128, false), placed, fill(2032, 64, true)],
+            // Overlapping unasked copy pulls in full planner.
+            &[copy(200, 9000, 64, false), fill(232, 64, true)],
+            &[fill(232, 64, true), copy(200, 9000, 64, false)],
+            // Zero-width unasked copy falls back to full planner.
+            &[copy(200, 9000, 0, false), fill(200, 64, true)],
+        ];
+        for &does in cases {
+            let has_copy = does.iter().any(|d| matches!(d, Does::Copy { .. }));
+            let has_placed = does.iter().any(|d| matches!(d, Does::Placed { .. }));
+            for by_order in [false, true] {
+                let (mut b1, mut b2) = (None, None);
+                let r1 = plan(does, 2, by_order, &mut b1);
+                let r2 = plan_fast(does, 2, by_order, &mut b2, has_copy, has_placed);
+                assert_eq!(r1, r2, "plan mismatch for by_order={by_order}, does={does:?}");
+                assert_eq!(b1, b2, "behind mismatch for by_order={by_order}, does={does:?}");
+            }
+        }
+        // Randomized equivalence across 1000 mixed fill/copy/placed sequences.
+        let mut seed = 0x5eed_cafe_u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % n
+        };
+        for _ in 0..1000 {
+            let does: Vec<Does> = (0..1 + next(10))
+                .map(|_| {
+                    let (a, b, len) = (next(64) as usize, next(64) as usize, next(12) as usize);
+                    let asked = next(3) == 0;
+                    match next(6) {
+                        0 => Does::Copy { dst: a, src: b, len, asked },
+                        1 | 2 => Does::Fill { src: a, len: len.max(1), asked, to: next(8) != 0 },
+                        3 => Does::Placed { dst: a, src: b, len: len.max(1) },
+                        4 => Does::Read { from: a, to: a + len.max(1), asked },
+                        _ => Does::Refresh { shadow: 1, from: a, to: a + len.max(1) },
+                    }
+                })
+                .collect();
+            let has_copy = does.iter().any(|d| matches!(d, Does::Copy { .. }));
+            let has_placed = does.iter().any(|d| matches!(d, Does::Placed { .. }));
+            for by_order in [false, true] {
+                let (mut b1, mut b2) = (None, None);
+                let r1 = plan(&does, 2, by_order, &mut b1);
+                let r2 = plan_fast(&does, 2, by_order, &mut b2, has_copy, has_placed);
+                assert_eq!(r1, r2, "fuzz mismatch by_order={by_order}, does={does:?}");
+                assert_eq!(b1, b2, "fuzz behind mismatch by_order={by_order}, does={does:?}");
+            }
+        }
     }
 
     /// Whatever the steps, done level by level (in a level every read

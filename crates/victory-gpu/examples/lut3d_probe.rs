@@ -131,7 +131,15 @@ fn compile(entry: PCSTR) -> Vec<u8> {
     }
 }
 
+#[allow(dead_code)]
 fn main() -> windows::core::Result<()> {
+    run_probe(|_| {}, false)
+}
+
+pub(crate) fn run_probe(
+    prime: impl FnOnce(&ID3D12Device),
+    check_linear: bool,
+) -> windows::core::Result<()> {
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
         let mut device: Option<ID3D12Device> = None;
@@ -148,6 +156,7 @@ fn main() -> windows::core::Result<()> {
             }
         }
         let device = device.expect("an NVIDIA adapter");
+        prime(&device);
         let fill = compile(s!("fill"));
         let probe = compile(s!("probe"));
         // SHIFT=<n>: n root signatures with static point samplers of their own made (and
@@ -696,6 +705,16 @@ fn main() -> windows::core::Result<()> {
             let u = (i as f32 + 0.5) / 64.0 * (3.0 / 33.0) + 10.0 / 33.0;
             let linear = (u * 33.0 - 0.5) / 32.0;
             let nearest = (u * 33.0).floor() / 32.0;
+            if check_linear {
+                // The hardware interpolator can quantize the cell fraction.
+                for channel in &t[..3] {
+                    assert!(
+                        (channel - linear).abs() < 0.0003,
+                        "sample {i}: {t:?}, expected {linear}"
+                    );
+                }
+                assert_eq!(t[3], 1.0, "sample {i} alpha");
+            }
             println!(
                 "{i:2} u*33={:.3} got {:.4} {:.4} {:.4}  linear {:.4} nearest {:.4}",
                 u * 33.0,

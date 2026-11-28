@@ -94,7 +94,9 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
     constrained().retain(|&(id, ..)| id != registration);
 }
 
-/// The window procedure a title window had before ours.
+/// The window procedure a title window had before ours. `victory_gpu`'s
+/// `title_window` looks for this property by its name too, to know the
+/// title's window from the others of the process.
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 
 /// Fullscreen, the English keyboard and the mouse capture are asked for
@@ -150,8 +152,28 @@ struct MouseCapture {
 static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
     std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
 
+/// Whether the pointer is held in the window and its motion sampled
+/// (`VICTORY_MOUSE_CAPTURE`, or the PC keyboard and mouse table `VICTORY_KBM`).
+fn capturing() -> bool {
+    enabled("VICTORY_MOUSE_CAPTURE") || enabled("VICTORY_KBM")
+}
+
+/// Wheel motion over the title's window, in 120ths of a detent, up positive.
+static WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The wheel's whole detents since the last call (up positive); what is
+/// left of a detent stays for the next.
+pub(super) fn take_wheel() -> i32 {
+    let mut whole = 0;
+    let _ = WHEEL.fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| {
+        whole = w / 120;
+        Some(w - whole * 120)
+    });
+    whole
+}
+
 fn capture_mouse(hwnd: HWND, active: bool) {
-    if !enabled("VICTORY_MOUSE_CAPTURE") { return; }
+    if !capturing() { return; }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
     unsafe {
@@ -184,7 +206,7 @@ fn capture_mouse(hwnd: HWND, active: bool) {
 }
 
 pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
-    if !enabled("VICTORY_MOUSE_CAPTURE") { return None; }
+    if !capturing() { return None; }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: sampling and warping serialize with capture/focus messages.
     unsafe {
@@ -192,7 +214,9 @@ pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
         let mut point = POINT::default();
         if wm::GetCursorPos(&mut point) == 0 { state.reference = None; return None; }
         let point = (point.x, point.y);
-        let warp = std::env::var_os("VICTORY_MOUSE_WARP").is_some_and(|v| v == "1");
+        // (The mouse as a stick, `VICTORY_KBM`, turns on past the window's
+        // edge: always from the centre.)
+        let warp = std::env::var_os("VICTORY_MOUSE_WARP").is_some_and(|v| v == "1") || enabled("VICTORY_KBM");
         let warped = (warp && wm::SetCursorPos(state.center.0, state.center.1) != 0)
             .then_some(state.center);
         Some(mouse_motion(&mut state.reference, point, warped))
@@ -363,6 +387,9 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     if message == wm::WM_SETFOCUS {
         english_input();
+    }
+    if message == wm::WM_MOUSEWHEEL && enabled("VICTORY_KBM") {
+        WHEEL.fetch_add(i32::from((wparam >> 16) as u16 as i16), Ordering::AcqRel);
     }
     match message {
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),
