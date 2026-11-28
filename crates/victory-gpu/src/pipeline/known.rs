@@ -73,7 +73,7 @@ fn key_bytes(key: &str) -> Option<[u8; 16]> {
     Some(id)
 }
 
-const MAX_PREFETCH_KEYS: usize = 16;
+const MAX_PREFETCH_KEYS: usize = 32;
 
 fn requested_keys(value: &str) -> HashSet<[u8; 16]> {
     let mut keys = HashSet::new();
@@ -578,9 +578,9 @@ mod tests {
         let mut offsets = HashMap::new();
         walk_shaders(&dir, |stage, hash, at, len| { offsets.insert(hash, (stage, at, len)); });
         let mut file = std::fs::File::open(dir.join(SHADERS)).unwrap();
-        for prior in ready.values() {
+        for (index, prior) in ready.values().enumerate() {
             let mut requests = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (shaders, g) = parse(&prior.entry, &mut |stage, hash| {
                     let &(stored, at, len) = offsets.get(hash)?;
                     assert_eq!(stage, stored);
@@ -597,6 +597,10 @@ mod tests {
                 }
             });
             let native = super::super::make::ready(&prior.pending).unwrap();
+            if index == 0 { super::super::make::tests::preload_wakes_a_draw(native); }
+            // A first draw can borrow the already finished object before any worker
+            // processes the title's own Pending. A queued clone has a distinct address.
+            assert!(std::ptr::eq(super::super::make::ready(&requests[3]).unwrap(), native));
             // The title also hands out a fresh object after the preload finished.
             super::super::make::early(&requests[2]);
             for request in requests {

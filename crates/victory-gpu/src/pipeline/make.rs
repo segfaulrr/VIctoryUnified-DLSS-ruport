@@ -38,6 +38,8 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// An exact recipe match on this device. Verify the shader bytes and graphics state once.
+    prepared: OnceLock<Option<&'static Pending>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -174,6 +176,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            prepared: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -183,10 +186,18 @@ impl Pending {
         &self.key
     }
 
+    fn prepared(&self) -> Option<&'static Pending> {
+        *self.prepared.get_or_init(|| super::known::prepared_for(self, &self.shaders))
+    }
+
+    fn finished_preload(&self) -> Option<&'static HostPipeline> {
+        self.prepared()?.made.get()?.as_ref()
+    }
+
     fn make(&self) {
         self.make_with(|| {
             let began = Instant::now();
-            if let Some(prior) = super::known::prepared_for(self, &self.shaders) {
+            if let Some(prior) = self.prepared() {
                 let finished_before = prior.made.get().is_some_and(Option::is_some);
                 // This runs on a compilation worker. If both creations meet,
                 // OnceLock elects one builder. A refusal still allows the
@@ -234,6 +245,7 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
     }
     match p.made.get() {
         Some(Some(_)) => None,
+        None if p.finished_preload().is_some() => None,
         None => Some("being made".into()),
         Some(None) => {
             let failed: Vec<String> = p
@@ -317,15 +329,18 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
         if super::known::has_prepared(&p.key) {
-            tracing::info!(key=p.key(), frame=crate::frame::current(), ready=p.made.get().is_some_and(Option::is_some),
+            let ready = p.made.get().is_some_and(Option::is_some) || p.finished_preload().is_some();
+            tracing::info!(key=p.key(), frame=crate::frame::current(), ready,
                 "title first requested a previously stalled pipeline");
         }
     }
-    if p.made.get().is_none() {
-        start(p, REQUESTED);
-        wait(p, crate::frame::current());
-    }
-    p.made.get()?.as_ref()
+    if let Some(made) = p.made.get() { return made.as_ref(); }
+    // The preload can finish after early() and before the worker gets the title object.
+    // Its native PSO and root signature live for this device's lifetime.
+    if let Some(native) = p.finished_preload() { return Some(native); }
+    start(p, REQUESTED);
+    wait(p, crate::frame::current());
+    p.made.get().and_then(Option::as_ref).or_else(|| p.finished_preload())
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -345,7 +360,7 @@ pub(crate) fn early(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
-    if let Some(prior) = super::known::prepared_for(p, &p.shaders) {
+    if let Some(prior) = p.prepared() {
         // hand_out calls early before publishing the title object. A recipe
         // already made on this device needs neither a queue slot nor a wait.
         if let Some(Some(pipeline)) = prior.made.get() {
@@ -369,7 +384,7 @@ pub(crate) fn early(p: &Arc<Pending>) {
 /// with no worker threads leaves loading and on-demand compilation as before.
 pub(super) fn preload(p: &Arc<Pending>) -> bool {
     if p.shaders.is_empty() || p.left_out.is_some() || !workers() { return false; }
-    start(p, EARLY);
+    start(p, PREFETCH);
     true
 }
 
@@ -415,7 +430,8 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    let finished = || p.made.get().is_some() || p.finished_preload().is_some();
+    while !finished() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -429,13 +445,13 @@ fn wait(p: &Pending, frame: u64) {
         static TRACE: OnceLock<bool> = OnceLock::new();
         if *TRACE.get_or_init(|| std::env::var("VICTORY_PIPELINE_WAIT_TRACE").as_deref() == Ok("1")) {
             tracing::info!(frame, key=%p.key, screen, elapsed_us=elapsed.as_micros() as u64,
-                budget_us=left.as_micros() as u64, ready=p.made.get().is_some(), "frame waited on a host pipeline");
+                budget_us=left.as_micros() as u64, ready=finished(), "frame waited on a host pipeline");
         }
     }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
-            made = p.made.get().is_some(),
+            made = finished(),
             shaders = ?p.shaders,
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
@@ -460,8 +476,9 @@ fn wait(p: &Pending, frame: u64) {
 
 const NOT_QUEUED: u8 = 0;
 const EARLY: u8 = 1;
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const PREFETCH: u8 = 2;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
 
 /// How many workers may make pipelines at once that are known to take long
 /// and that no draw has asked for: a quarter of them. On a fresh cache (a
@@ -486,6 +503,8 @@ struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
     screen: VecDeque<Arc<Pending>>,
+    /// Recipes selected from actual stalls; speculative until a draw promotes one.
+    prefetch: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
     /// being made ([`slow_limit`]).
@@ -498,6 +517,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             screen: VecDeque::new(),
+            prefetch: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
@@ -508,7 +528,8 @@ impl Queue {
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, slow_limit() != usize::MAX && super::library::slow(&p.key))
+        let slow = priority == EARLY && slow_limit() != usize::MAX && super::library::slow(&p.key);
+        self.push_as(p, priority, slow)
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
@@ -521,6 +542,8 @@ impl Queue {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if priority == PREFETCH {
+            self.prefetch.push_back(p.clone());
         } else if slow {
             self.slow.push_back(p.clone());
         } else {
@@ -530,22 +553,28 @@ impl Queue {
     }
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
-        // An early entry can have been promoted and claimed already.
-        let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
-            std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
+        // Promotions leave an old entry in its deque. Only its current priority can claim it.
+        let take = |list: &mut VecDeque<Arc<Pending>>, priority| {
+            std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == priority)
         };
-        let mut p = self.screen.pop_front();
-        if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
-            if p.is_none() && self.slow_now < slow_limit {
-                p = unclaimed(&mut self.slow);
-                if let Some(p) = &p {
-                    p.was_slow.store(true, Ordering::Relaxed);
-                    self.slow_now += 1;
-                }
-            }
-        }
-        let p = p?;
+        let mut take_limited = |list: &mut VecDeque<Arc<Pending>>, priority, limit| {
+            if self.slow_now >= limit { return None; }
+            let p = take(list, priority)?;
+            p.was_slow.store(true, Ordering::Relaxed);
+            self.slow_now += 1;
+            Some(p)
+        };
+        let p = if let Some(screen) = self.screen.pop_front() {
+            screen
+        } else if screens_only {
+            return None;
+        } else {
+            self.requested.pop_front()
+                // Keep room for work first encountered during play, including on a fresh driver cache.
+                .or_else(|| take_limited(&mut self.prefetch, PREFETCH, slow_limit.min(2)))
+                .or_else(|| take(&mut self.early, EARLY))
+                .or_else(|| take_limited(&mut self.slow, EARLY, slow_limit))?
+        };
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
     }
@@ -678,8 +707,34 @@ fn drained() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// Exercise a completed native object supplied by the private RTX fixture.
+    /// The title worker is already occupied and never publishes the title's own copy.
+    pub(in crate::pipeline) fn preload_wakes_a_draw(native: &HostPipeline) {
+        let prior: &'static Pending = Box::leak(Box::new(Pending::new(Vec::new(), None)));
+        let title = Arc::new(Pending::new(Vec::new(), None));
+        assert!(title.prepared.set(Some(prior)).is_ok());
+        title.queue_state.store(MAKING, Ordering::Relaxed);
+        let pipeline = native.clone();
+        let gate = std::sync::Barrier::new(2);
+        let elapsed = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                gate.wait();
+                std::thread::sleep(Duration::from_millis(30));
+                prior.make_with(|| Some(pipeline));
+            });
+            gate.wait();
+            let began = Instant::now();
+            let drawn = ready(&title).expect("the canonical completion must wake this draw");
+            assert!(std::ptr::eq(drawn, prior.made.get().unwrap().as_ref().unwrap()));
+            assert!(title.made.get().is_none());
+            began.elapsed()
+        });
+        assert!(elapsed < wait_budget().saturating_sub(Duration::from_millis(50)), "a completed preload consumed the frame budget: {elapsed:?}");
+        eprintln!("native preload wake: {:.1} ms; frame budget: {} ms", elapsed.as_secs_f64()*1000.0, wait_budget().as_millis());
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
@@ -783,6 +838,49 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    #[test]
+    fn a_draw_then_a_selected_recipe_go_before_background_work_without_exhausting_workers() {
+        let mut queue = Queue::new();
+        let background_slow = Arc::new(Pending::new(Vec::new(), None));
+        let ordinary = Arc::new(Pending::new(Vec::new(), None));
+        let selected = Arc::new(Pending::new(Vec::new(), None));
+        let next_selected = Arc::new(Pending::new(Vec::new(), None));
+        let demanded = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push_as(&background_slow, EARLY, true), Some(true));
+        assert_eq!(queue.push_as(&ordinary, EARLY, false), Some(true));
+        for p in [&selected, &next_selected, &demanded] {
+            assert_eq!(queue.push_as(p, PREFETCH, true), Some(true));
+        }
+        assert_eq!(queue.push_as(&demanded, REQUESTED, true), Some(false));
+        assert!(queue.pop(true, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &demanded));
+        assert_eq!(queue.slow_now, 0);
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &selected));
+        assert!(selected.was_slow.load(Ordering::Relaxed));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &ordinary));
+        assert!(queue.pop(false, 1).is_none());
+        queue.slow_now -= 1;
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &next_selected));
+        queue.slow_now -= 1;
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &background_slow));
+        queue.slow_now -= 1;
+        assert!(queue.pop(false, 1).is_none());
+    }
+
+    #[test]
+    fn selected_work_stays_bounded_even_if_the_ordinary_slow_limit_is_disabled() {
+        let mut q = Queue::new();
+        for _ in 0..3 {
+            q.push_as(&Arc::new(Pending::new(Vec::new(), None)), PREFETCH, false);
+        }
+        assert!(q.pop(false, usize::MAX).is_some());
+        assert!(q.pop(false, usize::MAX).is_some());
+        assert!(q.pop(false, usize::MAX).is_none());
+        let draw = Arc::new(Pending::new(Vec::new(), None));
+        q.push_as(&draw, REQUESTED, false);
+        assert!(Arc::ptr_eq(&q.pop(false, usize::MAX).unwrap(), &draw));
     }
 
     #[test]
