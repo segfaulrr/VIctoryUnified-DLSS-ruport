@@ -1,0 +1,58 @@
+# Раскладка клавиатуры и мыши для Play.cmd и Play-SeriesX.cmd (VICTORY_KBM=1).
+# Отключить и играть как раньше: Play.cmd -GamepadOnly. Настоящий геймпад работает в любом случае.
+# Игра видит обычный геймпад Xbox: здесь пишется, какие клавиши жмут его кнопки.
+# Строка: КНОПКА_ГЕЙМПАДА = клавиша, клавиша   (строка заменяет все клавиши этой кнопки)
+# Кнопки: A B X Y LB RB LT RT LS RS (нажатие стиков) UP DOWN LEFT RIGHT (крестовина) MENU VIEW
+#          LS_UP LS_DOWN LS_LEFT LS_RIGHT (левый стик), RS_UP RS_DOWN RS_LEFT RS_RIGHT (правый стик)
+# Клавиши: буквы, цифры, F2 F4-F12, Space Enter Esc Tab Back Shift RShift Ctrl RCtrl Alt CapsLock
+#          Up Down Left Right Insert Delete Home End PageUp PageDown, Mouse1-Mouse5, WheelUp WheelDown
+# F1 — меню эмулятора, F3 — панель статистики: их назначить нельзя.
+# Мышь — правый стик (камера). Caps Lock переключает «пешком» / «за рулём».
+
+sensitivity = 1.0      # скорость камеры от мыши: 0.5 медленнее, 2 быстрее
+invert_y = 0           # 1 — инвертировать вертикаль мыши
+car_toggle = CapsLock  # клавиша переключения пешком/за рулём
+car_at_start = 0       # 1 — начинать в режиме «за рулём»
+
+[foot]
+LS_UP = W
+LS_DOWN = S
+LS_LEFT = A
+LS_RIGHT = D
+A = Shift, Enter       # бег; «да» в меню
+X = Space              # прыжок
+Y = F                  # сесть/выйти из машины
+B = R, Back            # перезарядка; «назад» в меню
+LB = Tab               # колесо оружия
+RB = Q                 # укрытие
+LT = Mouse2            # прицел
+RT = Mouse1            # огонь
+LS = Ctrl              # присесть/скрытность
+RS = C, Mouse3         # посмотреть назад
+UP = Up, T             # телефон
+DOWN = Down
+LEFT = Left, WheelDown
+RIGHT = Right, E, WheelUp
+MENU = Esc, P, M       # пауза/карта
+VIEW = V               # смена камеры
+
+[car]
+LS_LEFT = A
+LS_RIGHT = D
+LS_UP = Ctrl           # наклон вперёд
+LS_DOWN = Shift        # наклон назад
+RT = W                 # газ
+LT = S                 # тормоз/задний ход
+RB = Space             # ручник
+Y = F                  # выйти из машины
+A = Enter
+B = R, Back
+LB = Tab
+LS = H, Q              # гудок
+RS = C, Mouse3
+UP = Up, T
+DOWN = Down
+LEFT = Left, WheelDown
+RIGHT = Right, E, WheelUp
+MENU = Esc, P, M
+VIEW = V
