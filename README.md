@@ -1,5 +1,7 @@
 # VIctory RTX Pack
 
+Для объединения с ruport начните с карты коммитов, конфликтов и проверок на RTX 5070. [Инструкция для интеграции](docs/merge-rtx5070-ru.md)
+
 This build combines the local Wave 2b renderer and PSO recipes with VIctory-NVIDIA v2026.11.28.01 (63b902fe) and the memory-stack series by skornuta (memory-portable a4c7347f, patch bundle 85c86c17). The source is licensed under GPL-3.0-or-later. The package's Russian README describes its launchers.
 
 The main launcher enables slot eviction, allocator trimming, packed indirect budgets and pooled preludes. The Memory launcher additionally enables GPU texture detiling and ring trimming, shader usage feedback, a 64 MiB spare staging limit and a 256 MiB spare upload limit. Its shader cache is separate. CPU uploads retain this fork's suballocated buffer offsets, video-plane path and fallback for unsupported layouts. GPU-tagged submissions use the fence reserved by their own queue submission. Host refreshes already compare 64 KiB pages. Save imports retain settings and can restore interrupted per-directory swaps at the next start. MFG Unlocker downloads and loading are omitted in this build.
