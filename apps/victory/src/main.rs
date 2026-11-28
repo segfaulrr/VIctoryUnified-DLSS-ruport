@@ -316,6 +316,9 @@ enum Command {
     /// of the translator.
     Shaders {
         paths: Vec<PathBuf>,
+        /// Print the identity and native stages of each container that cannot translate.
+        #[arg(long)]
+        list_failures: bool,
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
@@ -520,7 +523,7 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
-        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
+        Command::Shaders { paths, jobs, list_failures } => translate::precompile(paths, jobs, list_failures),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
@@ -533,7 +536,7 @@ fn main() -> Result<()> {
                 println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
             }
             play::explain_preload();
-            translate::precompile(paths, jobs)?;
+            translate::precompile(paths, jobs, false)?;
             warm::run(jobs, None, false, false, None)?;
             warm::into_library(jobs)
         }

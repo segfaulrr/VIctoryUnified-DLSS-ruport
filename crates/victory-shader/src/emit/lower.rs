@@ -83,6 +83,14 @@ pub(crate) struct Parts<'a> {
     pub mesh_stride: u32,
 }
 
+impl Parts<'_> {
+    /// The meshlet collector keeps its guest 64-bit mask operations, but reserves output
+    /// separately per host wave. Its thread indices address the workgroup-wide bitset.
+    fn independent_host_waves(&self) -> bool {
+        self.p.wave64 && !self.native.wave64
+    }
+}
+
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),
@@ -1900,7 +1908,7 @@ impl<'a> Lower<'a> {
                     pair_waves = group / 64;
                     s.lds_dwords += 9 * pair_waves;
                 }
-            } else if console_lanes && group > wave && ticket_on() {
+            } else if console_lanes && group > wave && ticket_on() && !x.independent_host_waves() {
                 // the flat id rounded down is not a host wave's base on every host (#1243)
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
@@ -5177,7 +5185,7 @@ impl<'a> Lower<'a> {
     /// plus the lane index. (A bijection while each host wave holds a
     /// wave-aligned run of flat ids, as the console's waves do.)
     fn thread_id(&mut self, c: u8) -> Val {
-        if !self.console_lanes {
+        if !self.console_lanes || self.x.independent_host_waves() {
             return self.compute_id("threadIdInGroup.i32", 95, c);
         }
         let [x, y, _] = self.s.threads.expect("compute");

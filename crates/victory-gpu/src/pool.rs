@@ -865,6 +865,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Two devices may return different heap requirements for the same description.
+/// Keep the owning device alive in the thread's slot so its address cannot be reused.
 fn texture_allocation_info(device: &ID3D12Device, d: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_ALLOCATION_INFO {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = *ON.get_or_init(|| {

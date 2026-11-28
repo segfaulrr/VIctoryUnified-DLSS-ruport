@@ -11683,6 +11683,7 @@ struct Meter {
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
+    drawn_at_present: u64,
     logged: std::time::Instant,
     /// The last present counted, and the intervals between presents since
     /// the last frame-rate line, in ms: what the average hides (stutter).
@@ -11703,6 +11704,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
+            drawn_at_present: crate::draw::drawn(),
             logged: now,
             last: now,
             intervals: Vec::with_capacity(512),
@@ -11717,6 +11719,9 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        let drawn = crate::draw::drawn();
+        crate::pipeline::source_present(drawn.saturating_sub(self.drawn_at_present));
+        self.drawn_at_present = drawn;
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -11738,7 +11743,6 @@ impl Meter {
             return;
         }
         frame_times_line(&mut self.intervals);
-        let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;

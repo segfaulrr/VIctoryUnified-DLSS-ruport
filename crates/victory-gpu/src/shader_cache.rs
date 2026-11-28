@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
-use victory_shader::{HwStage, RootType};
+use victory_shader::{HwStage, RootType, ShaderError};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -66,9 +66,13 @@ fn build() -> [u8; 32] {
         // executable had cached with the switch unset.
         for name in [
             "VICTORY_WAVE_WIDE",
+            // Private replay rules change both successful translations and cached refusals.
+            "VICTORY_REPLAYED_WAVE_RULES",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
+            "VICTORY_LOOPS_WAVE",
+            "VICTORY_LDS_FIRST_INIT",
             "VICTORY_F16_NEAREST",
             "VICTORY_FILTER_3D",
             "VICTORY_HELPER_OWN",
@@ -131,10 +135,10 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = victory_shader::emit::translate;
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
-        None => translate(container),
+        None => translate(container).map_err(|e| e.to_string()),
     }?;
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
@@ -149,7 +153,12 @@ struct Translate<F> {
     ran: AtomicBool,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+// Only this exact compiler refusal persists; device errors, IO and every other refusal retry.
+// The existing key includes the full container, translator version, host limits and settings.
+const WAVE32_REFUSED: &[u8] = b"VSR1:no-wave32-lowering";
+const MISSING_WAVE32: ShaderError = ShaderError::Unsupported { offset: 0, what: victory_shader::emit::NO_WAVE32 };
+
+impl<F: Fn(&[u8]) -> Result<HostShader, ShaderError> + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {
         "shader.dxil"
     }
@@ -159,8 +168,11 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
-        Ok(encode(&shader))
+        match (self.translate)(&input[32..]) {
+            Ok(shader) => Ok(encode(&shader)),
+            Err(ShaderError::Unsupported { offset: 0, what: victory_shader::emit::NO_WAVE32 }) => Ok(WAVE32_REFUSED.to_vec()),
+            Err(e) => Err(e.into()),
+        }
     }
 }
 
@@ -168,7 +180,7 @@ fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    translate: impl Fn(&[u8]) -> Result<HostShader, ShaderError> + Send + Sync,
 ) -> Result<HostShader, String> {
     let input = [&build[..], container].concat();
     let converter = Translate {
@@ -179,7 +191,11 @@ fn cached(
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
-        if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+        let bytes = std::fs::read(&path).ok();
+        if bytes.as_deref() == Some(WAVE32_REFUSED) {
+            return Err(MISSING_WAVE32.to_string());
+        }
+        if let Some(shader) = bytes.as_deref().and_then(decode) {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
             } else {
@@ -193,7 +209,7 @@ fn cached(
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    (converter.translate)(container).map_err(|e| e.to_string())
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -430,9 +446,24 @@ mod tests {
         assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
 
-        // Failures are not stored.
-        let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
-        assert!(cached(&cache, &build, b"other", fail).is_err());
+        let other = |_: &[u8]| Err(ShaderError::Unsupported { offset: 0, what: "another refusal" });
+        assert!(cached(&cache, &build, b"other", other).is_err());
+        assert!(cached(&cache, &build, b"other", translate).is_ok());
+    }
+
+    #[test]
+    fn wave32_refusal_is_specific_to_shader_and_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let runs = AtomicU64::new(0);
+        let refuse = |_: &[u8]| { runs.fetch_add(1, Ordering::Relaxed); Err(MISSING_WAVE32) };
+        for _ in 0..2 {
+            assert_eq!(cached(&cache, &[1; 32], b"shader", refuse), Err(MISSING_WAVE32.to_string()));
+        }
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        let fixed = |_: &[u8]| Ok(shader());
+        assert_eq!(cached(&cache, &[2; 32], b"shader", fixed), Ok(shader()));
+        assert_eq!(cached(&cache, &[1; 32], b"other", fixed), Ok(shader()));
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {

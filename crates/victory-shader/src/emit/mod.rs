@@ -111,11 +111,16 @@ mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
 #[cfg(all(test, windows))]
+mod meshlet_tests;
+#[cfg(all(test, windows))]
 mod wave64_tests;
+#[cfg(all(test, windows))]
+mod wave64_replay_tests;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
+use crate::wave_profile::{self, Route};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
@@ -525,6 +530,24 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    // This collector clears a group-wide triangle bitset, atomically marks it, then
+    // compacts the set bits. A wave reserves count(mask) output records with one LDS
+    // atomic add; each selected lane writes its record at base + prefix(mask).
+    // Independent reservations by 32 lanes preserve every triangle and the total.
+    // Decode the original 64-bit EXEC/mask pairs in the IR, including both mbcnt ops.
+    if native.wave64
+        && lower::host_max_wave() == 32
+        && matches!(native.io, crate::native::StageIo::Cs(cs)
+            if cs.threads == [1024, 1, 1] && cs.lds_bytes() == 32 * 1024)
+        && wave_profile::selected(c, native) == Some(Route::Collector)
+    {
+        let mut partition = native.clone();
+        partition.wave64 = false;
+        let loops = lower::loop_branches(p, st);
+        let st = structure::structure_wide_host(p, &st.wide, &loops)?;
+        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        return emit_once(c, &partition, p, &st, io, &res);
+    }
     let first = emit_once(c, native, p, st, io, res);
     if !matches!(first, Err(ShaderError::Unsupported { .. })) || !loops_wave(native) {
         return first;
@@ -672,6 +695,9 @@ fn emit_once(
         // each its own way: their host waves meet per console wave ([`widen`]). (Its
         // `CS_CollectTriangles_Meshlets`, groups of 1024, does not fit that way: its own LDS
         // is the host group's whole 32 KiB.)
+        // The three dynamic-model emitters exhaust the ordinary forms at an LDS read/write
+        // in a lane branch. With exactly one console wave per group both halves can meet at
+        // those branches; preserve the execution masks on vector loads and stores.
         let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
             && matches!(
                 c.digest,
@@ -683,7 +709,11 @@ fn emit_once(
             )
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
                 && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+        let replayed = wave_profile::selected(c, native);
+        let wide_on = wide_option.as_ref().map_or_else(
+            || scene_kernel || matches!(replayed, Some(Route::Widen | Route::KeepBranches)),
+            |v| v == "1",
+        );
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
@@ -720,7 +750,14 @@ fn emit_once(
                         forms[0].1.as_ref().map(|f| &f.0),
                         Some(p),
                     ];
-                    if let Some(base) = bases.into_iter().flatten().next() {
+                    // Water has separate paths for the two gathered depths. Dropping their
+                    // EXEC branches can leave the 2D output untouched after the 3D writes.
+                    let base = if replayed == Some(Route::KeepBranches) {
+                        Some(p)
+                    } else {
+                        bases.into_iter().flatten().next()
+                    };
+                    if let Some(base) = base {
                         let again = widen(c, native, base, why, driver_loop, wide_on);
                         report("wave-wide branches", &again);
                         if done(&again) {
@@ -795,7 +832,7 @@ fn emit_once(
         if wave == Some(64) && lower::host_max_wave() == 32 {
             Err(ShaderError::Unsupported {
                 offset: 0,
-                what: "no wave32 lowering for this wave64 program",
+                what: NO_WAVE32,
             })
         } else {
             Ok(shader)
@@ -817,6 +854,9 @@ fn emit_once(
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
 }
+
+/// A deterministic refusal for this shader, translator and host-wave configuration.
+pub const NO_WAVE32: &str = "no wave32 lowering for this wave64 program";
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the

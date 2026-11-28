@@ -417,7 +417,7 @@ fn may_hold_shaders(path: &std::path::Path) -> bool {
 }
 
 /// Every shader found into the cache runs translate from.
-pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list_failures: bool) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
@@ -457,6 +457,22 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                                     }
                                 }
                                 Err(why) => {
+                                    if list_failures {
+                                        let programs = Container::parse(&bytes).ok().and_then(|c| {
+                                            let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+                                            native_programs(part.data).ok()
+                                        });
+                                        let stages = match programs.as_deref() {
+                                            None => "?".into(),
+                                            Some([]) => "none".into(),
+                                            Some(programs) => programs.iter()
+                                                .map(|p| format!("{:?}", p.stage)).collect::<Vec<_>>().join("+"),
+                                        };
+                                        println!(
+                                            "shader refused {} stages={stages} {}{}: {why}",
+                                            &hash.to_hex()[..16], entry.path().display(), job.label(),
+                                        );
+                                    }
                                     let mut failed = lock(&failed);
                                     failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
                                 }

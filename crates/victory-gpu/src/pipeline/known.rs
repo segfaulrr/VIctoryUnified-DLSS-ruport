@@ -73,7 +73,7 @@ fn key_bytes(key: &str) -> Option<[u8; 16]> {
     Some(id)
 }
 
-const MAX_PREFETCH_KEYS: usize = 32;
+const MAX_PREFETCH_KEYS: usize = 33;
 
 fn requested_keys(value: &str) -> HashSet<[u8; 16]> {
     let mut keys = HashSet::new();
@@ -575,12 +575,15 @@ mod tests {
         let ready = PREPARED.get().expect("a captured recipe was queued");
         assert_eq!(ready.len(), requested_keys(&std::env::var("VICTORY_PREFETCH_KEYS").unwrap()).len());
         assert!(!ready.is_empty());
+        let cold_key = std::env::var("VICTORY_TEST_COLD_KEY").ok();
+        if let Some(key) = &cold_key { assert!(ready.contains_key(key)); }
         let mut offsets = HashMap::new();
         walk_shaders(&dir, |stage, hash, at, len| { offsets.insert(hash, (stage, at, len)); });
         let mut file = std::fs::File::open(dir.join(SHADERS)).unwrap();
         for (index, prior) in ready.values().enumerate() {
             let mut requests = Vec::new();
-            for _ in 0..4 {
+            let exercise_cold = cold_key.as_deref() == Some(prior.pending.key());
+            for _ in 0..(4 + usize::from(exercise_cold)) {
                 let (shaders, g) = parse(&prior.entry, &mut |stage, hash| {
                     let &(stored, at, len) = offsets.get(hash)?;
                     assert_eq!(stage, stored);
@@ -597,6 +600,9 @@ mod tests {
                 }
             });
             let native = super::super::make::ready(&prior.pending).unwrap();
+            if exercise_cold {
+                super::super::make::tests::cold_draw_uses_native_after_budget(requests.pop().unwrap(), native);
+            }
             if index == 0 { super::super::make::tests::preload_wakes_a_draw(native); }
             // A first draw can borrow the already finished object before any worker
             // processes the title's own Pending. A queued clone has a distinct address.

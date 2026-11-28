@@ -44,6 +44,8 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
+    /// A draw missed its in-world budget. Later uses poll the native result while the worker runs.
+    deferred: OnceLock<Instant>,
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
@@ -179,6 +181,7 @@ impl Pending {
             prepared: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            deferred: OnceLock::new(),
         }
     }
 
@@ -219,13 +222,18 @@ impl Pending {
         self.made.get_or_init(|| {
             // A failed translation must complete this queue entry and wake its waiters:
             // a panic left `made` empty for ever and the worker thread gone with it.
-            match catch_unwind(AssertUnwindSafe(build)) {
+            let native = match catch_unwind(AssertUnwindSafe(build)) {
                 Ok(pipeline) => pipeline,
                 Err(_) => {
                     tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
                     None
                 }
+            };
+            if let Some(first_miss) = self.deferred.get() && trace_waits() {
+                tracing::info!(key=%self.key, unavailable_us=first_miss.elapsed().as_micros() as u64,
+                    ready=native.is_some(), "cold gameplay pipeline finished after a deferred draw");
             }
+            native
         });
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -283,6 +291,63 @@ fn wait_budget() -> Duration {
         tracing::info!(millis, "host pipeline wait budget per frame");
         Duration::from_millis(millis)
     })
+}
+
+/// The shared allowance between two source presents in gameplay. Unset keeps the legacy policy.
+fn world_budget() -> Option<Duration> {
+    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_WORLD_PIPELINE_WAIT_MS").ok()?.trim().parse::<u64>().ok()?;
+        tracing::info!(millis, "ordinary pipeline wait budget per source present in gameplay");
+        Some(Duration::from_millis(millis))
+    })
+}
+
+#[derive(Default)]
+struct WorldWindow {
+    present: u64,
+    scene_grace: u8,
+    spent: Duration,
+}
+
+impl WorldWindow {
+    fn presented(&mut self, draws: u64) {
+        self.present = self.present.wrapping_add(1);
+        // A single sparse frame (e.g. while ordinary draws await PSOs) is still gameplay.
+        self.scene_grace = if draws > 300 { 3 } else { self.scene_grace.saturating_sub(1) };
+        self.spent = Duration::ZERO;
+    }
+
+    fn reserve(&mut self, budget: Duration) -> Option<(u64, Duration)> {
+        if self.scene_grace == 0 { return None; }
+        let left = budget.saturating_sub(self.spent);
+        self.spent += left;
+        Some((self.present, left))
+    }
+
+    fn refund(&mut self, present: u64, unused: Duration) {
+        if self.present == present {
+            self.spent = self.spent.saturating_sub(unused);
+        }
+    }
+}
+
+static WORLD: Mutex<WorldWindow> = Mutex::new(WorldWindow { present: 0, scene_grace: 0, spent: Duration::ZERO });
+
+/// The title's present advances the window once. A generated display frame must
+/// not replenish the allowance while the same source frame is being recorded.
+pub(crate) fn source_present(draws: u64) {
+    if world_budget().is_some() {
+        WORLD.lock().unwrap_or_else(|e| e.into_inner()).presented(draws);
+    }
+}
+
+/// Binding precedes the first draw on a command list. Only use asynchronous workers here.
+pub(crate) fn bound(p: &Arc<Pending>) {
+    if world_budget().is_some() && p.left_out.is_none() && p.made.get().is_none()
+        && p.finished_preload().is_none() && workers() {
+        start(p, REQUESTED);
+    }
 }
 
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
@@ -404,6 +469,9 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
+    if !screen && let Some(budget) = world_budget() && wait_in_world(p, frame, &WORLD, budget) {
+        return;
+    }
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
         return;
@@ -427,31 +495,16 @@ fn wait(p: &Pending, frame: u64) {
     if left.is_zero() {
         return;
     }
-    let started = Instant::now();
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let finished = || p.made.get().is_some() || p.finished_preload().is_some();
-    while !finished() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    drop(held);
-    let elapsed = started.elapsed();
+    let elapsed = wait_for(p, left);
     let waited = elapsed.min(left);
-    if elapsed >= Duration::from_millis(25) {
-        static TRACE: OnceLock<bool> = OnceLock::new();
-        if *TRACE.get_or_init(|| std::env::var("VICTORY_PIPELINE_WAIT_TRACE").as_deref() == Ok("1")) {
-            tracing::info!(frame, key=%p.key, screen, elapsed_us=elapsed.as_micros() as u64,
-                budget_us=left.as_micros() as u64, ready=finished(), "frame waited on a host pipeline");
-        }
+    if elapsed >= Duration::from_millis(25) && trace_waits() {
+        tracing::info!(frame, key=%p.key, screen, elapsed_us=elapsed.as_micros() as u64,
+            budget_us=left.as_micros() as u64, ready=p.complete(), "frame waited on a host pipeline");
     }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
-            made = finished(),
+            made = p.complete(),
             shaders = ?p.shaders,
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
@@ -467,11 +520,51 @@ fn wait(p: &Pending, frame: u64) {
             }
         }
     }
+}
+
+fn wait_in_world(p: &Pending, frame: u64, window: &Mutex<WorldWindow>, budget: Duration) -> bool {
+    let (present, left) = {
+        let mut world = window.lock().unwrap_or_else(|e| e.into_inner());
+        if world.scene_grace != 0 && p.deferred.get().is_some() { return true; }
+        let Some(slot) = world.reserve(budget) else { return false; };
+        slot
+    };
+    let elapsed = if left.is_zero() { Duration::ZERO } else { wait_for(p, left) };
+    if left > elapsed {
+        window.lock().unwrap_or_else(|e| e.into_inner()).refund(present, left - elapsed);
+    }
+    if !p.complete() && p.deferred.set(Instant::now()).is_ok() && trace_waits() {
+        tracing::info!(frame, present, key=%p.key, elapsed_us=elapsed.as_micros() as u64,
+            budget_us=left.as_micros() as u64, "gameplay draw deferred for a cold host pipeline");
+    }
+    true
+}
+
+fn trace_waits() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var("VICTORY_PIPELINE_WAIT_TRACE").as_deref() == Ok("1"))
+}
+
+impl Pending {
+    fn complete(&self) -> bool {
+        self.made.get().is_some() || self.finished_preload().is_some()
+    }
+}
+
+fn wait_for(p: &Pending, left: Duration) -> Duration {
+    let started = Instant::now();
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !p.complete() {
+        let rest = left.saturating_sub(started.elapsed());
+        if rest.is_zero() { break; }
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    drop(held);
+    let elapsed = started.elapsed();
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(
-        crate::copystat::C::PipelineWaitUs,
-        started.elapsed().as_micros() as u64,
-    );
+    crate::copystat::add(crate::copystat::C::PipelineWaitUs, elapsed.as_micros() as u64);
+    elapsed
 }
 
 const NOT_QUEUED: u8 = 0;
@@ -710,6 +803,49 @@ fn drained() {
 pub(super) mod tests {
     use super::*;
 
+    #[test]
+    fn gameplay_reservations_follow_presents_and_ignore_late_refunds() {
+        let mut w = WorldWindow::default();
+        let budget = Duration::from_millis(8);
+        assert!(w.reserve(budget).is_none());
+        w.presented(301);
+        let (first, a) = w.reserve(budget).unwrap();
+        assert_eq!(a, budget);
+        assert_eq!(w.reserve(budget), Some((first, Duration::ZERO)));
+        w.refund(first, Duration::from_millis(3));
+        assert_eq!(w.reserve(budget), Some((first, Duration::from_millis(3))));
+        w.presented(0);
+        assert_eq!(w.reserve(budget), Some((first + 1, budget)));
+        w.refund(first, budget);
+        assert_eq!(w.reserve(budget), Some((first + 1, Duration::ZERO)));
+        w.presented(0);
+        w.presented(0);
+        assert!(w.reserve(budget).is_none());
+    }
+
+    #[test]
+    fn two_title_tokens_in_one_present_cannot_wait_twice_on_a_cold_pipeline() {
+        let window = Mutex::new(WorldWindow::default());
+        window.lock().unwrap().presented(4500);
+        let a = Pending::new(Vec::new(), None);
+        let b = Pending::new(Vec::new(), None);
+        let budget = Duration::from_millis(8);
+        let t = Instant::now();
+        assert!(wait_in_world(&a, 15970, &window, budget));
+        let first = t.elapsed();
+        let t = Instant::now();
+        assert!(wait_in_world(&a, 15971, &window, budget));
+        assert!(wait_in_world(&b, 15971, &window, budget));
+        let second = t.elapsed();
+        assert!(a.deferred.get().is_some() && b.deferred.get().is_some());
+        assert_eq!(window.lock().unwrap().spent, budget);
+        window.lock().unwrap().presented(4500);
+        assert!(wait_in_world(&a, 15972, &window, budget));
+        assert_eq!(window.lock().unwrap().spent, Duration::ZERO);
+        assert!(first >= budget);
+        eprintln!("cold PSO, two title tokens in one source present: first {first:?}, repeat and second PSO {second:?}");
+    }
+
     /// Exercise a completed native object supplied by the private RTX fixture.
     /// The title worker is already occupied and never publishes the title's own copy.
     pub(in crate::pipeline) fn preload_wakes_a_draw(native: &HostPipeline) {
@@ -734,6 +870,27 @@ pub(super) mod tests {
         });
         assert!(elapsed < wait_budget().saturating_sub(Duration::from_millis(50)), "a completed preload consumed the frame budget: {elapsed:?}");
         eprintln!("native preload wake: {:.1} ms; frame budget: {} ms", elapsed.as_secs_f64()*1000.0, wait_budget().as_millis());
+    }
+
+    pub(in crate::pipeline) fn cold_draw_uses_native_after_budget(cold: Arc<Pending>, native: &HostPipeline) {
+        assert_eq!(world_budget(), Some(Duration::from_millis(8)));
+        assert!(!cold.screen);
+        // Force the real captured recipe to arrive cold. Hold the worker until after both requests.
+        assert!(cold.prepared.set(None).is_ok());
+        cold.queue_state.store(MAKING, Ordering::Relaxed);
+        source_present(4500);
+        let began = Instant::now();
+        assert!(ready(&cold).is_none());
+        let first = began.elapsed();
+        let repeat = Instant::now();
+        wait(&cold, crate::frame::current().wrapping_add(1));
+        let second = repeat.elapsed();
+        assert!(cold.deferred.get().is_some() && first + second < Duration::from_millis(150));
+        cold.make_with(|| Some(native.clone()));
+        let got = ready(&cold).expect("the next draw must bind the completed PSO");
+        assert!(std::ptr::eq(got, cold.made.get().unwrap().as_ref().unwrap()));
+        eprintln!("native deferred PSO {}: first {first:?}, next title token {second:?}; later draw bound the completed pipeline", cold.key());
+        for _ in 0..3 { source_present(0); }
     }
 
     #[test]
