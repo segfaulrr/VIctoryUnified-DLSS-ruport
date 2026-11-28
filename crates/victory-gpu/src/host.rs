@@ -10196,6 +10196,9 @@ impl Meter {
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
+            if let Some(cpu) = crate::cpumeter::line(frames) {
+                tracing::info!("{cpu}");
+            }
             crate::tiles::status();
             {
                 let [queued, due, away, partly, oldest] =
@@ -10401,6 +10404,7 @@ impl Host {
     /// shown; else, in diagnostics builds, whether the frame was black.
     #[allow(dead_code)]
     pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
+        let _cpu = crate::cpumeter::span(crate::cpumeter::Part::Present);
         self.present_planes(texture, state, None, frame)
     }
 

@@ -22,6 +22,9 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+// (VICTORY_CPU_METER) where a frame's time goes on the host's own CPU
+#[cfg(windows)]
+mod cpumeter;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 mod copystep; // (coder W) VICTORY_REFRESH_ACCOUNT=1 (per-copy refresh account)

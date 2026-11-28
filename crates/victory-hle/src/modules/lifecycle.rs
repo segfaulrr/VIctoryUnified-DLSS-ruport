@@ -240,6 +240,68 @@ fn hook(hwnd: HWND) {
     }
 }
 
+/// Borderless full screen on F11: the window's style and place before it,
+/// kept so the key puts them back. Only the window changes; the swap chain
+/// stretches to it on its own (`fit`), so none of DXGI's own mode switch is
+/// involved. The title's Alt+Enter does switch it, and nothing here handles
+/// the buffers that then need making again: its picture freezes while its
+/// sound goes on.
+static WINDOWED: Mutex<Option<(isize, RECT)>> = Mutex::new(None);
+
+/// Puts the window over the whole of its monitor, or back where it was.
+fn toggle_full_screen(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    let mut was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain window and monitor calls on the title's own window.
+    unsafe {
+        if let Some((style, place)) = was.take() {
+            wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, style);
+            wm::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                place.left,
+                place.top,
+                place.right - place.left,
+                place.bottom - place.top,
+                wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER,
+            );
+            tracing::info!("full screen off (F11)");
+            return;
+        }
+        let mut place = RECT::default();
+        if wm::GetWindowRect(hwnd, &raw mut place) == 0 {
+            return;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if monitor.is_null() || GetMonitorInfoW(monitor, &raw mut info) == 0 {
+            return;
+        }
+        let whole = info.rcMonitor;
+        let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE);
+        wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, (wm::WS_POPUP | wm::WS_VISIBLE) as isize);
+        wm::SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            whole.left,
+            whole.top,
+            whole.right - whole.left,
+            whole.bottom - whole.top,
+            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER,
+        );
+        *was = Some((style, place));
+        tracing::info!(
+            width = whole.right - whole.left,
+            height = whole.bottom - whole.top,
+            "full screen on (F11)"
+        );
+    }
+}
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -250,6 +312,11 @@ extern "system" fn window_proc(
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
         end_title("window closed", Box::new(|| {}));
+        return 0;
+    }
+    // F11: borderless full screen, which the title has no setting for.
+    if message == wm::WM_KEYDOWN && wparam == 0x7A {
+        toggle_full_screen(hwnd);
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu

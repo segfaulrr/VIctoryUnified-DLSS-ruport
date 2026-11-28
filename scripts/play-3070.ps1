@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory)][string]$Game,
     [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
     [ValidateRange(0, 3)][int]$MipDrop = 1,
@@ -35,7 +35,22 @@ Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Na
 $gameDir = Split-Path -Parent (Resolve-Path -LiteralPath $Game)
 $set = [ordered]@{
     VICTORY_GAME_DIR             = $gameDir
+    VICTORY_HALF_VIEWS           = '1'
+    VICTORY_E5_ALPHA_ONE        = '1'
+    VICTORY_E5_METER            = '1'
+    VICTORY_PLANE_NOW            = '1'
+    VICTORY_CONFIG               = 'D:\victory\VIctoryUnified-DLSS\victory.toml'
+    VICTORY_DLSS_FG_RENDER_SIZE  = '1280x720'
     VICTORY_PIPELINE_BOOK        = '1'
+    VICTORY_LOG_SYNC             = '1'
+    VICTORY_LIBRARY_SAVE_S       = '10'
+    VICTORY_SHADOWMASK           = '1'
+    VICTORY_THIN                 = '1'
+    VICTORY_AMBIENT_SPECULAR     = '1'
+    VICTORY_CPU_METER            = '0'
+    VICTORY_NARROW_WRITES = '1'
+    VICTORY_LEAVE_OUT = '03e3e26783a5799b,049459e0c78e0d50,06bb6e728c7c99bf,0873f80dd84a3c5c,08e50a381bf0a55d,09a73f5bcb3ee2e8,0fa0a1fcb90a8d21,11276d0c8bbe180a,130d3d04172e5456,2cc4c197ee29e291,3257f01e42c55983,381b0f5373ee35d4,381ef16494cc782d,3932709b61f074d0,3b91b8b7fbd36f87,41d9434155880e8a,47ab71a31354a7c6,4be59685cba35bdf,50e8544533433879,51ada146938b49a2,526c84818961beb6,5e7cd6d3557a6c35,697f2629f7dc5be0,6d7fe7745ab9c6d8,7168dd781ca7efb9,88def822f75bd744,89ed0b981f99573c,8e5d070d8d4793ea,9d1d228b02e56a96,a14c1da4be7b9837,a6478bc7f3711c07,bb85ae39b74872a7,c7d7a6283fad3cd6,d2b169b82f67ec5b,dd411d22d78b3625,edb8e66237fc38e6,f9ed53343e371f47,fd8393c7f4e0e3da'
+    VICTORY_BIND_SAME            = '0'
     VICTORY_LOG                  = 'info'
     VICTORY_FRAME_INTERVAL_MS    = '16.667'
 
@@ -62,7 +77,7 @@ $set = [ordered]@{
     VICTORY_ASYNC_SUBMIT         = '1'
     VICTORY_QUEUE2               = '1'
     VICTORY_INDIRECT_WINDOW      = '1'
-    VICTORY_TEXTURE_NO_WAIT      = '1'
+    VICTORY_TEXTURE_NO_WAIT      = '0'
     VICTORY_COPY_PLAIN           = '1'
     VICTORY_WIDE_TEXTURES        = '1'
     VICTORY_INDIRECT_GATHER      = '1'
@@ -93,7 +108,6 @@ $set = [ordered]@{
     VICTORY_BAKE_TEXTURES_MS     = '10000'
     VICTORY_HEAP_PASS_MAX        = '0'
     VICTORY_HEAP_CHANGED_MAX     = '0'
-    VICTORY_LEAVE_OUT            = '02384a60fda6f2d0'
     VICTORY_WC_NO_BACK           = '1'
     VICTORY_WC_NO_BACK_MIN_KB    = '1024'
     VICTORY_SYNC_IN_PLACE        = '1'
@@ -103,7 +117,7 @@ $set = [ordered]@{
     VICTORY_HEAP_SYNC_AT_SUBMIT  = '1'
     VICTORY_SOFT_VIEWS           = 'copies'
     VICTORY_SAMPLERS_MADE        = '1'
-    VICTORY_TABLE_NAMED_ONLY     = '1'
+    VICTORY_TABLE_NAMED_ONLY    = '1'
     VICTORY_QUEUE_MARKS          = '1'
     VICTORY_PORT_CONSTANTS       = '1'
     VICTORY_EARLY_DEPTH          = '1'
@@ -155,3 +169,5 @@ Write-Host "Log: $logPath"
 $ErrorActionPreference = 'Continue'
 & $exe run $Game --execute --console $Console 2>&1 | Tee-Object -FilePath $logPath
 exit $LASTEXITCODE
+
+

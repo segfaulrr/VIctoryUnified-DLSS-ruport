@@ -266,9 +266,27 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// shortcut: copies between such a target and a texture the title fills
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
+/// (bands) `VICTORY_E5_STANDIN`: what stands in for R9G9B9E5 (67).
+/// `rgba16`: R16G16B16A16_FLOAT (10), a 10-bit mantissa a channel, which is
+/// the console format's 9 and more; it keeps a negative value and whatever a
+/// pass exported to alpha. Unset or `r11g11b10`: R11G11B10_FLOAT (26), which
+/// stores no negative value and has 6 bits a channel (5 for blue), under the
+/// console's 9: smooth light posterizes, and the sky and the bounced light
+/// the title keeps in this format are where that shows.
+#[cfg(windows)]
+fn e5_stand_in_format() -> u32 {
+    static TO: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *TO.get_or_init(|| match std::env::var("VICTORY_E5_STANDIN").unwrap_or_default().trim() {
+        "rgba16" => 10,
+        _ => 26,
+    })
+}
 pub(crate) fn target_format(format: u32) -> u32 {
-    const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 26)];
-    let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
+    #[cfg(windows)]
+    let stand_ins: [(u32, u32); 3] = [(86, 28), (115, 28), (67, e5_stand_in_format())];
+    #[cfg(not(windows))]
+    let stand_ins: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 26)];
+    let Some(i) = stand_ins.iter().position(|&(f, _)| f == format) else {
         return format;
     };
     #[cfg(windows)]
@@ -276,7 +294,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
         use windows::Win32::Graphics::Direct3D12::*;
         static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
         let refused = REFUSED.get_or_init(|| {
-            STAND_INS.map(|(f, to)| {
+            stand_ins.map(|(f, to)| {
                 let Some(host) = crate::host::host() else {
                     return false;
                 };
@@ -302,7 +320,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
             })
         });
         if refused[i] {
-            return STAND_INS[i].1;
+            return stand_ins[i].1;
         }
     }
     format

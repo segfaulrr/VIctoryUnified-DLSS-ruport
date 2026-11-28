@@ -64,6 +64,16 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// (shadow mask) One of the title's `CS_TraceShadowRays` programs, which
+    /// do not translate: a descriptor read only as data at a computed place
+    /// in a table. The title then reads what was left in the images they
+    /// would have written.
+    #[cfg(windows)]
+    pub(crate) shadowmask: bool,
+    /// (shadow mask) The descriptor ranges the console program names, read
+    /// from the container: a translation it has none of cannot tell them.
+    #[cfg(windows)]
+    uses: OnceLock<Vec<victory_shader::UsedResource>>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -116,6 +126,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                #[cfg(windows)]
+                shadowmask: stage == "compute"
+                    && bytes.windows(18).any(|w| w == b"CS_TraceShadowRays"),
+                #[cfg(windows)]
+                uses: OnceLock::new(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -318,6 +333,36 @@ pub(crate) fn label(this: This) -> Arc<str> {
     p.host.label(p.builder)
 }
 
+#[cfg(windows)]
+impl Shader {
+    /// (shadow mask) The descriptor ranges the console program names. They
+    /// are in the container, so a program that does not translate has them
+    /// all the same.
+    pub(crate) fn native_uses(&self) -> &[victory_shader::UsedResource] {
+        self.uses.get_or_init(|| {
+            let Ok(c) = victory_shader::Container::parse(&self.container) else {
+                return Vec::new();
+            };
+            let Some(part) = c.part(victory_shader::FourCC::DXIL).or(c.part(victory_shader::FourCC::ACCC)) else {
+                return Vec::new();
+            };
+            let Ok(programs) = victory_shader::native_programs(part.data) else {
+                return Vec::new();
+            };
+            programs.into_iter().next().map(|n| n.used).unwrap_or_default()
+        })
+    }
+}
+
+/// (shadow mask) The container of the title's pipeline `this`, if its
+/// program is one of the `CS_TraceShadowRays` ones.
+#[cfg(windows)]
+pub(crate) fn shadowmask_shader<'a>(this: This) -> Option<&'a Arc<Shader>> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).shaders.first().filter(|s| s.shadowmask)
+}
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {

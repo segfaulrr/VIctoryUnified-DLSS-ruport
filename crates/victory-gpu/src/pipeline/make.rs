@@ -101,9 +101,27 @@ fn leave_out() -> &'static [String] {
     })
 }
 
+/// (ported from fxceless/victory-fork) The light in the water's volume, in
+/// tiles (`water_shading:CS_TransmissionVolumetrics_Tiled` and
+/// `_Tiled_LocalLights`): programs of one 64-lane wave a group, which a host
+/// of 32-lane waves gets in the wave-wide form only. In that form they leave
+/// whole tiles of open water dark, around boats, along shores and under
+/// bridges, and take about 15 ms of the card a frame (their runs on an RTX
+/// 5070: 25 fps with them, 30 without, the blocks gone). Left out, the water
+/// has no light of its own depth (darker, bluer) and no blocks;
+/// `VICTORY_WATER_LIGHT=1` runs them as before. Taken by name, where they
+/// take the hashes of the title 1.0.2.1, so that another build is covered.
+fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    !*ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "1"))
+        && named(shaders, b"CS_TransmissionVolumetrics_Tiled")
+}
+
 fn left_out(shaders: &[Arc<Shader>], family: Option<usize>) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
+    }    if water_light_left_out(shaders) {
+        return Some("the water's tiled light on a host of 32-lane waves (dark blocks; VICTORY_WATER_LIGHT=1 runs it), left out");
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {

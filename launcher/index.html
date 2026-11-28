@@ -1,0 +1,813 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Victory Launcher</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: dark control room over a neon dusk horizon — one bold hero, quiet technical panels below. */
+:root {
+  color-scheme: dark;
+  --ink:#05060c; --panel:#0c1018; --panel-2:#121826; --panel-3:#18203180;
+  --line:#232c42; --line-2:#2f3a55;
+  --fg:#e9edf8; --muted:#8b96b2; --faint:#5e6882;
+  --hot:#ff3d8a; --cool:#22d3ee; --sun:#ffb347; --violet:#a855f7;
+  --ok:#45d483; --warn:#f5b73d; --bad:#f8716a;
+  --font-display:"Chakra Petch","Segoe UI Semibold",system-ui,sans-serif;
+  --font-body:"Inter","Segoe UI",system-ui,sans-serif;
+  --font-mono:"JetBrains Mono","Cascadia Mono",ui-monospace,monospace;
+  --r-sm:6px; --r-md:10px; --r-lg:16px;
+}
+* { box-sizing:border-box; }
+html, body { height:100%; }
+body {
+  margin:0; background:var(--ink); color:var(--fg);
+  font-family:var(--font-body); font-size:15px; line-height:1.55;
+  -webkit-font-smoothing:antialiased; overflow-x:hidden;
+}
+img { max-width:100%; }
+[hidden] { display:none !important; }
+
+.wrap { width:100%; max-width:1180px; margin-inline:auto;
+  padding-left:max(16px, env(safe-area-inset-left,0px));
+  padding-right:max(16px, env(safe-area-inset-right,0px)); }
+
+.topbar { position:sticky; top:0; z-index:20; background:#080b12e6; backdrop-filter:blur(14px); border-bottom:1px solid var(--line); -webkit-app-region:drag; }
+.topbar-in { display:flex; align-items:center; gap:14px; padding-block:11px; }
+.mark { display:flex; align-items:center; gap:10px; font-family:var(--font-display); font-weight:700; letter-spacing:.14em; font-size:13px; text-transform:uppercase; }
+.mark-glyph { width:26px; height:26px; border-radius:7px; background:linear-gradient(145deg,var(--hot),var(--violet) 55%,var(--cool)); display:grid; place-items:center; font-size:11px; color:#0a0c13; font-weight:700; box-shadow:0 0 18px #ff3d8a55; }
+.mark em { font-style:normal; color:var(--muted); }
+.topright { margin-left:auto; display:flex; align-items:center; gap:10px; -webkit-app-region:no-drag; }
+.pill { font-family:var(--font-mono); font-size:11px; padding:3px 9px; border-radius:999px; white-space:nowrap; border:1px solid currentColor; }
+.p-ok { color:var(--ok); background:#45d4831a; }
+.p-warn { color:var(--warn); background:#f5b73d14; }
+.xbtn { -webkit-app-region:no-drag; border:1px solid var(--line-2); background:#10151f; color:var(--muted); width:28px; height:28px; border-radius:7px; cursor:pointer; font-size:14px; line-height:1; transition:color .2s, border-color .2s; }
+.xbtn:hover { color:var(--bad); border-color:var(--bad); }
+
+.hero { position:relative; overflow:hidden; border-bottom:1px solid var(--line);
+  background:radial-gradient(120% 80% at 50% 108%, #ff3d8a33 0%, transparent 60%),
+             linear-gradient(180deg,#070a12 0%,#140b22 38%,#3b1140 62%,#7a1f49 80%,#c93f5c 92%,#ff8a4c 100%); }
+.scene { position:absolute; inset:0; pointer-events:none; }
+.sun { position:absolute; left:50%; bottom:72px; width:190px; height:190px; margin-left:-95px; border-radius:50%;
+  background:linear-gradient(180deg,#ffe08a 0%,#ffb347 42%,#ff5f8d 100%);
+  box-shadow:0 0 90px #ff7a5c66, 0 0 180px #ff3d8a3d; animation:sun-breathe 7s ease-in-out infinite; }
+.sun::after { content:""; position:absolute; inset:0; border-radius:50%;
+  background:repeating-linear-gradient(180deg,transparent 0 14px,#140b2299 14px 17px,transparent 17px 30px,#140b22cc 30px 35px);
+  -webkit-mask-image:linear-gradient(180deg,transparent 38%,#000 60%); mask-image:linear-gradient(180deg,transparent 38%,#000 60%); }
+@keyframes sun-breathe { 0%,100%{transform:translateY(0) scale(1)} 50%{transform:translateY(-5px) scale(1.015)} }
+.grid-floor { position:absolute; left:-30%; right:-30%; bottom:-10px; height:180px;
+  background-image:repeating-linear-gradient(90deg,#22d3ee33 0 1px,transparent 1px 70px),repeating-linear-gradient(0deg,#22d3ee22 0 1px,transparent 1px 28px);
+  transform:perspective(240px) rotateX(72deg); transform-origin:50% 100%;
+  -webkit-mask-image:linear-gradient(180deg,transparent,#000 45%); mask-image:linear-gradient(180deg,transparent,#000 45%);
+  animation:floor-run 5.5s linear infinite; }
+@keyframes floor-run { to { background-position:0 28px, 0 28px; } }
+.skyline { position:absolute; left:0; right:0; bottom:56px; width:100%; height:120px; opacity:.85; }
+.palms { position:absolute; left:0; right:0; bottom:34px; width:100%; height:190px; }
+.palm-l { transform-origin:62px 180px; animation:sway 9s ease-in-out infinite; }
+.palm-r { transform-origin:1038px 178px; animation:sway 11s ease-in-out infinite reverse; }
+@keyframes sway { 0%,100%{transform:rotate(-1.1deg)} 50%{transform:rotate(1.4deg)} }
+.scan { position:absolute; inset:0; background:repeating-linear-gradient(180deg,#00000026 0 1px,transparent 1px 3px); mix-blend-mode:overlay; }
+.sweep { position:absolute; left:0; right:0; height:160px; top:-160px; background:linear-gradient(180deg,transparent,#ffffff12 50%,transparent); animation:sweep 7.5s linear infinite; }
+@keyframes sweep { to { transform:translateY(900px); } }
+.grain { position:absolute; inset:-50%; opacity:.055;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E");
+  animation:grain-shift .9s steps(3) infinite; }
+@keyframes grain-shift { 0%{transform:translate(0,0)} 33%{transform:translate(-3%,2%)} 66%{transform:translate(2%,-3%)} 100%{transform:translate(0,0)} }
+
+.hero-in { position:relative; padding-block:54px 42px; display:grid; gap:30px; grid-template-columns:minmax(0,1.25fr) minmax(0,1fr); align-items:end; }
+.eyebrow { font-family:var(--font-mono); font-size:11px; letter-spacing:.22em; text-transform:uppercase; color:var(--cool); margin:0 0 12px; }
+.title { font-family:var(--font-display); font-weight:700; font-size:clamp(38px,7.2vw,74px); line-height:.94; letter-spacing:-.015em; margin:0; text-wrap:balance; text-shadow:0 0 38px #ff3d8a4d; }
+.title .vi { background:linear-gradient(100deg,var(--sun),var(--hot) 48%,var(--violet)); -webkit-background-clip:text; background-clip:text; color:transparent; animation:neon 6s ease-in-out infinite; }
+@keyframes neon { 0%,92%,100%{filter:brightness(1)} 94%{filter:brightness(1.45)} 96%{filter:brightness(.82)} }
+.sub { color:#d7dcecd9; max-width:46ch; margin:14px 0 0; }
+
+.launch { display:flex; flex-direction:column; gap:12px; }
+.playbtn { position:relative; border:0; cursor:pointer; font-family:var(--font-display); font-weight:700; letter-spacing:.1em; text-transform:uppercase; font-size:18px; color:#0a0c13; padding:19px 26px; border-radius:var(--r-md);
+  background:linear-gradient(135deg,#ffd27a,var(--sun) 35%,var(--hot) 100%); box-shadow:0 10px 34px #ff3d8a3d, inset 0 1px 0 #ffffff66;
+  transition:transform .14s ease, box-shadow .22s ease, filter .22s ease; overflow:hidden; }
+.playbtn::after { content:""; position:absolute; inset:0; background:linear-gradient(100deg,transparent 30%,#ffffff5c 48%,transparent 66%); transform:translateX(-120%); animation:shine 4.5s ease-in-out infinite; }
+@keyframes shine { 0%,62%{transform:translateX(-120%)} 82%,100%{transform:translateX(130%)} }
+.playbtn:hover { transform:translateY(-2px); box-shadow:0 16px 44px #ff3d8a55, inset 0 1px 0 #ffffff80; filter:saturate(1.08); }
+.playbtn:active { transform:translateY(1px) scale(.994); }
+.playbtn[disabled] { filter:grayscale(.45) brightness(.8); cursor:progress; }
+.playbtn:focus-visible,.tab:focus-visible,.sw:focus-visible,.chipbtn:focus-visible,.ghost:focus-visible,.xbtn:focus-visible { outline:2px solid var(--cool); outline-offset:3px; }
+.launch-meta { display:flex; flex-wrap:wrap; gap:8px 16px; font-family:var(--font-mono); font-size:11.5px; color:#c6cde0cc; }
+.launch-meta b { color:var(--fg); font-weight:500; }
+
+.tabsrow { border-bottom:1px solid var(--line); background:#080b12; position:relative; z-index:2; }
+.tabs { display:flex; gap:2px; overflow-x:auto; scrollbar-width:none; position:relative; }
+.tabs::-webkit-scrollbar { display:none; }
+.tab { appearance:none; border:0; background:transparent; color:var(--muted); font-family:var(--font-display); font-weight:600; font-size:13px; letter-spacing:.08em; text-transform:uppercase; padding:15px 16px; cursor:pointer; white-space:nowrap; transition:color .18s ease; }
+.tab:hover { color:#cfd6e8; }
+.tab[aria-selected="true"] { color:var(--fg); }
+.tabink { position:absolute; bottom:0; height:2px; background:linear-gradient(90deg,var(--hot),var(--cool)); border-radius:2px; transition:transform .32s cubic-bezier(.3,.9,.3,1), width .32s cubic-bezier(.3,.9,.3,1); box-shadow:0 0 12px #ff3d8a88; }
+
+.sheet { padding-block:28px 44px; }
+.grid3 { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(258px,1fr)); }
+.grid2 { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); }
+.card { background:linear-gradient(180deg,var(--panel-2),var(--panel)); border:1px solid var(--line); border-radius:var(--r-lg); padding:18px; min-width:0; transition:border-color .2s ease, transform .2s ease; }
+.card.lift:hover { border-color:var(--line-2); transform:translateY(-2px); }
+.card h3 { margin:0 0 14px; font-family:var(--font-display); font-size:12px; font-weight:600; letter-spacing:.16em; text-transform:uppercase; color:var(--muted); display:flex; align-items:center; gap:9px; }
+.card h3::before { content:""; width:5px; height:5px; border-radius:50%; background:var(--cool); box-shadow:0 0 9px var(--cool); }
+.card.hot h3::before { background:var(--hot); box-shadow:0 0 9px var(--hot); }
+.card.sun h3::before { background:var(--sun); box-shadow:0 0 9px var(--sun); }
+.kv { display:grid; grid-template-columns:1fr auto; gap:9px 14px; font-size:13.5px; margin:0; }
+.kv dt { color:var(--muted); min-width:0; }
+.kv dd { margin:0; font-family:var(--font-mono); font-size:12.5px; text-align:right; font-variant-numeric:tabular-nums; }
+.big { font-family:var(--font-display); font-size:34px; font-weight:700; line-height:1; font-variant-numeric:tabular-nums; }
+.big small { font-size:14px; color:var(--muted); font-weight:500; margin-left:4px; }
+.meter { height:7px; background:#0a0e18; border:1px solid var(--line); border-radius:99px; overflow:hidden; margin-top:10px; }
+.meter i { display:block; height:100%; border-radius:99px; background:linear-gradient(90deg,var(--cool),var(--violet)); transition:width .9s cubic-bezier(.2,.8,.2,1); }
+
+.row { display:flex; align-items:flex-start; gap:14px; padding:13px 0; border-top:1px solid #1a2132; }
+.row:first-of-type { border-top:0; }
+.row .txt { flex:1 1 auto; min-width:0; }
+.row .txt b { display:block; font-weight:600; font-size:14px; }
+.row .txt span { display:block; color:var(--muted); font-size:12.5px; margin-top:2px; }
+.row code { font-family:var(--font-mono); font-size:11px; color:var(--faint); display:block; margin-top:4px; word-break:break-all; }
+.sw { flex:0 0 auto; width:46px; height:26px; border-radius:99px; border:1px solid var(--line-2); background:#0a0e18; position:relative; cursor:pointer; padding:0; transition:background .25s ease, border-color .25s ease; }
+.sw::after { content:""; position:absolute; top:2px; left:2px; width:20px; height:20px; border-radius:50%; background:#6b7694; transition:transform .28s cubic-bezier(.34,1.56,.64,1), background .25s ease; }
+.sw[aria-checked="true"] { background:linear-gradient(90deg,#22d3ee33,#ff3d8a44); border-color:var(--hot); }
+.sw[aria-checked="true"]::after { transform:translateX(20px); background:linear-gradient(135deg,#fff,var(--hot)); }
+.sw[disabled] { opacity:.45; cursor:not-allowed; }
+
+.seg { display:grid; grid-template-columns:repeat(auto-fit,minmax(74px,1fr)); gap:6px; background:#0a0e18; border:1px solid var(--line); border-radius:var(--r-md); padding:5px; }
+.chipbtn { border:0; background:transparent; cursor:pointer; color:var(--muted); font-family:var(--font-display); font-weight:600; font-size:12px; letter-spacing:.06em; padding:9px 6px; border-radius:var(--r-sm); transition:background .2s ease,color .2s ease; }
+.chipbtn[aria-pressed="true"] { background:linear-gradient(135deg,#ff3d8a2e,#22d3ee22); color:var(--fg); box-shadow:inset 0 0 0 1px #ff3d8a4d; }
+.chipbtn:hover { color:var(--fg); }
+
+.chip { display:inline-flex; align-items:center; gap:6px; font-family:var(--font-mono); font-size:11px; padding:3px 9px; border-radius:99px; white-space:nowrap; border:1px solid currentColor; }
+.chip::before { content:""; width:5px; height:5px; border-radius:50%; background:currentColor; }
+.c-ok{color:var(--ok);background:#45d4831a} .c-part{color:var(--warn);background:#f5b73d1a}
+.c-open{color:var(--bad);background:#f8716a18} .c-info{color:var(--cool);background:#22d3ee18}
+
+.fixes { display:grid; gap:10px; }
+.fix { display:grid; grid-template-columns:1fr auto; gap:6px 14px; align-items:start; padding:14px 15px; border:1px solid var(--line); border-left:3px solid var(--line-2); border-radius:var(--r-md); background:var(--panel-3); transition:background .2s ease; }
+.fix:hover { background:#1a2131a8; }
+.fix.ok{border-left-color:var(--ok)} .fix.part{border-left-color:var(--warn)} .fix.open{border-left-color:var(--bad)}
+.fix b { font-weight:600; font-size:14px; }
+.fix p { margin:4px 0 0; color:var(--muted); font-size:13px; grid-column:1/-1; }
+.fix p code { font-family:var(--font-mono); font-size:11.5px; color:#a9b4cf; background:#0a0e18; padding:1px 5px; border-radius:4px; }
+
+.log { font-family:var(--font-mono); font-size:11.5px; line-height:1.75; background:#06080e; border:1px solid var(--line); border-radius:var(--r-md); padding:14px; overflow:auto; color:#aab4cd; max-height:360px; }
+.log div { white-space:pre; }
+
+.ver { display:flex; flex-wrap:wrap; align-items:baseline; gap:10px; }
+.ver b { font-family:var(--font-display); font-size:26px; font-weight:700; }
+.ghost { border:1px solid var(--line-2); background:#10151f; color:var(--fg); font-family:var(--font-display); font-weight:600; font-size:12.5px; letter-spacing:.08em; text-transform:uppercase; padding:11px 16px; border-radius:var(--r-md); cursor:pointer; transition:border-color .2s,background .2s,transform .15s; }
+.ghost:hover { border-color:var(--cool); background:#141b28; }
+.ghost:active { transform:translateY(1px); }
+.ghost[disabled] { opacity:.55; cursor:progress; }
+
+.steps { display:grid; gap:9px; }
+.step { display:flex; align-items:center; gap:11px; font-size:13.5px; color:var(--faint); transition:color .25s ease; }
+.step .dot { width:17px; height:17px; border-radius:50%; border:1.5px solid var(--line-2); display:grid; place-items:center; flex:0 0 auto; font-size:10px; color:transparent; transition:border-color .25s,background .25s,color .25s; }
+.step.run { color:var(--fg); }
+.step.run .dot { border-color:var(--cool); border-right-color:transparent; animation:spin .8s linear infinite; }
+.step.done { color:#c3cbdf; }
+.step.done .dot { border-color:var(--ok); background:var(--ok); color:#06080e; animation:none; }
+@keyframes spin { to { transform:rotate(360deg); } }
+
+.bar { height:9px; background:#06080e; border:1px solid var(--line); border-radius:99px; overflow:hidden; }
+.bar i { display:block; height:100%; width:0; background:linear-gradient(90deg,var(--cool),var(--hot)); transition:width .45s ease; }
+.bar.idle i { width:32%; background:linear-gradient(90deg,transparent,var(--cool),transparent); animation:idle 1.4s ease-in-out infinite; }
+@keyframes idle { 0%{transform:translateX(-110%)} 100%{transform:translateX(340%)} }
+
+canvas.spark { width:100%; height:56px; min-height:56px; display:block; }
+
+.field { display:grid; gap:6px; margin-top:12px; }
+.field label { font-size:12.5px; color:var(--muted); }
+.field input { width:100%; font-family:var(--font-mono); font-size:12px; color:var(--fg); background:#06080e; border:1px solid var(--line); border-radius:var(--r-sm); padding:10px 11px; min-width:0; }
+.field input:focus { outline:2px solid var(--cool); outline-offset:1px; }
+
+.statusbar { border-top:1px solid var(--line); background:#080b12; }
+.statusbar-in { display:flex; align-items:center; gap:14px; padding-block:10px; font-family:var(--font-mono); font-size:11.5px; color:var(--muted); flex-wrap:wrap; }
+.pulse { width:7px; height:7px; border-radius:50%; background:var(--ok); box-shadow:0 0 0 0 #45d48399; animation:pulse 2.1s ease-out infinite; flex:0 0 auto; }
+@keyframes pulse { 70%{box-shadow:0 0 0 9px #45d48300} 100%{box-shadow:0 0 0 0 #45d48300} }
+.ticker { flex:1 1 220px; min-width:0; overflow:hidden; }
+.ticker span { display:inline-block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%; }
+@keyframes slide { from{transform:translateX(8%)} to{transform:translateX(-100%)} }
+
+.rise { animation:rise .5s cubic-bezier(.2,.8,.2,1) both; }
+@keyframes rise { from{opacity:0;transform:translateY(12px)} to{opacity:1;transform:none} }
+
+@media (prefers-reduced-motion: reduce) {
+  *,*::before,*::after { animation-duration:.001ms !important; animation-iteration-count:1 !important; transition-duration:.001ms !important; }
+}
+@media (max-width: 780px) {
+  .hero-in { grid-template-columns:1fr; padding-block:40px 34px; }
+  .sun { width:150px; height:150px; margin-left:-75px; bottom:60px; }
+}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="wrap topbar-in">
+    <div class="mark"><span class="mark-glyph">VI</span><span>Victory <em>Launcher</em></span></div>
+    <div class="topright">
+      <span class="pill p-warn" id="conn">подключение…</span>
+      <button class="xbtn" id="quit" title="Закрыть лаунчер" aria-label="Закрыть лаунчер">✕</button>
+    </div>
+  </div>
+</header>
+
+<section class="hero">
+  <div class="scene" aria-hidden="true">
+    <div class="sun"></div>
+    <svg class="skyline" viewBox="0 0 1100 120" preserveAspectRatio="none">
+      <g fill="#1b0f28">
+        <rect x="40" y="52" width="34" height="68"/><rect x="82" y="30" width="22" height="90"/>
+        <rect x="112" y="66" width="40" height="54"/><rect x="160" y="18" width="18" height="102"/>
+        <rect x="186" y="58" width="52" height="62"/><rect x="246" y="40" width="26" height="80"/>
+        <rect x="280" y="72" width="44" height="48"/><rect x="332" y="26" width="20" height="94"/>
+        <rect x="360" y="60" width="36" height="60"/><rect x="404" y="46" width="28" height="74"/>
+        <rect x="700" y="48" width="30" height="72"/><rect x="738" y="70" width="46" height="50"/>
+        <rect x="792" y="22" width="19" height="98"/><rect x="819" y="56" width="38" height="64"/>
+        <rect x="865" y="38" width="24" height="82"/><rect x="897" y="66" width="50" height="54"/>
+        <rect x="955" y="30" width="21" height="90"/><rect x="984" y="62" width="40" height="58"/>
+      </g>
+      <g fill="#ffb34733">
+        <rect x="88" y="40" width="4" height="6"/><rect x="96" y="54" width="4" height="6"/>
+        <rect x="166" y="30" width="4" height="6"/><rect x="338" y="38" width="4" height="6"/>
+        <rect x="798" y="34" width="4" height="6"/><rect x="961" y="42" width="4" height="6"/>
+      </g>
+    </svg>
+    <svg class="palms" viewBox="0 0 1100 190" preserveAspectRatio="xMidYMax meet">
+      <g class="palm-l" fill="#0c0714">
+        <path d="M60 180 q4-46 7-74 l6 0 q-2 30-5 74z"/>
+        <path d="M66 104 q-30-26-56-22 q24-14 58 10z"/><path d="M66 104 q-20-34-48-42 q30 2 52 36z"/>
+        <path d="M68 104 q22-30 54-30 q-28 12-48 34z"/><path d="M68 104 q30-16 58-6 q-30-4-54 14z"/>
+        <path d="M67 102 q6-30-6-50 q18 18 12 50z"/>
+      </g>
+      <g class="palm-r" fill="#0c0714">
+        <path d="M1040 178 q-5-44-8-72 l-6 0 q3 29 6 72z"/>
+        <path d="M1034 102 q30-26 56-22 q-24-14-58 10z"/><path d="M1034 102 q20-34 48-42 q-30 2-52 36z"/>
+        <path d="M1032 102 q-22-30-54-30 q28 12 48 34z"/><path d="M1032 102 q-30-16-58-6 q30-4 54 14z"/>
+        <path d="M1033 100 q-6-30 6-50 q-18 18-12 50z"/>
+      </g>
+    </svg>
+    <div class="grid-floor"></div><div class="scan"></div><div class="sweep"></div><div class="grain"></div>
+  </div>
+
+  <div class="wrap hero-in">
+    <div class="rise">
+      <p class="eyebrow">Xbox Series build · трансляция на лету</p>
+      <h1 class="title">Grand Theft Auto <span class="vi">VI</span></h1>
+      <p class="sub">Консольная сборка запускается на ПК через слой VIctory: шейдеры переводятся из GFX10 в DXIL, вызовы Direct3D отражаются на хост. Профиль собирается под вашу видеокарту.</p>
+    </div>
+    <div class="launch rise" style="animation-delay:.08s">
+      <button class="playbtn" id="play">Запустить игру</button>
+      <div class="launch-meta">
+        <span>профиль <b id="m-profile">—</b></span>
+        <span>кадры <b id="m-fg">—</b></span>
+        <span>слой <b id="m-exe">—</b></span>
+      </div>
+      <div class="bar" id="bar" hidden><i></i></div>
+      <div class="steps" id="steps" hidden>
+        <div class="step"><span class="dot">✓</span>Проверка файлов и слоя</div>
+        <div class="step"><span class="dot">✓</span>Передача параметров профиля</div>
+        <div class="step"><span class="dot">✓</span>Запуск victory.exe</div>
+        <div class="step"><span class="dot">✓</span>Ожидание окна игры</div>
+      </div>
+      <p id="launchmsg" style="margin:0;font-size:12.5px;color:var(--warn)" hidden></p>
+    </div>
+  </div>
+</section>
+
+<div class="tabsrow">
+  <div class="wrap">
+    <div class="tabs" role="tablist" aria-label="Разделы лаунчера">
+      <button class="tab" role="tab" aria-selected="true"  aria-controls="p-play" id="t-play">Игра</button>
+      <button class="tab" role="tab" aria-selected="false" aria-controls="p-set"  id="t-set">Настройки</button>
+      <button class="tab" role="tab" aria-selected="false" aria-controls="p-fix"  id="t-fix">Исправления</button>
+      <button class="tab" role="tab" aria-selected="false" aria-controls="p-log"  id="t-log">Журнал</button>
+      <button class="tab" role="tab" aria-selected="false" aria-controls="p-upd"  id="t-upd">Обновления</button>
+      <span class="tabink" id="ink"></span>
+    </div>
+  </div>
+</div>
+
+<main>
+  <section class="wrap sheet" id="p-play" role="tabpanel" aria-labelledby="t-play">
+    <article class="card sun" style="width:100%;display:block;margin-bottom:16px">
+      <h3>Пути</h3>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">
+        <button class="ghost" id="browse">Выбрать папку…</button>
+        <button class="ghost" id="detect">Найти заново</button>
+        <span class="chip c-info" id="paths-state">не проверено</span>
+      </div>
+      <p style="margin:0 0 14px;font-size:12.5px;color:var(--muted)">Укажите папку, внутри которой лежит игра или слой — остальное лаунчер найдёт сам. Папку игры он узнаёт по файлу shaders.rpf, папку слоя — по scripts\play-3070.ps1.</p>
+      <div class="grid2">
+        <div class="field">
+          <label for="f-root">Папка слоя VIctory</label>
+          <input id="f-root" spellcheck="false" placeholder="D:\victory\VIctoryUnified-DLSS">
+        </div>
+        <div class="field">
+          <label for="f-game">Исполняемый файл игры</label>
+          <input id="f-game" spellcheck="false" placeholder="...\Game\<имя>.exe">
+        </div>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px">
+        <button class="ghost" id="savepaths">Сохранить</button>
+      </div>
+      <dl class="kv" style="margin-top:14px">
+        <dt>Чем запускать</dt><dd><select id="p-runner" style="font-family:var(--font-mono);font-size:12px;color:var(--fg);background:#06080e;border:1px solid var(--line);border-radius:6px;padding:5px 8px;max-width:100%"><option>—</option></select></dd>
+        <dt>Streamline</dt><dd id="p-sl">—</dd>
+      </dl>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
+        <button class="ghost" id="getsl" hidden>Скачать Streamline</button>
+      </div>
+      <p id="detect-notes" style="margin:10px 0 0;font-size:12.5px;color:var(--muted)" hidden></p>
+    </article>
+    <div class="grid3">
+      <article class="card lift">
+        <h3>Железо</h3>
+        <dl class="kv">
+          <dt>Видеокарта</dt><dd id="hw-gpu">—</dd>
+          <dt>Видеопамять</dt><dd id="hw-vram">—</dd>
+          <dt>Процессор</dt><dd id="hw-cpu">—</dd>
+          <dt>Потоков</dt><dd id="hw-cores">—</dd>
+          <dt>Оперативная память</dt><dd id="hw-ram">—</dd>
+        </dl>
+        <div class="meter"><i id="hw-bar" style="width:0%"></i></div>
+        <p style="margin:8px 0 0;font-size:12px;color:var(--muted)" id="hw-note">определяю железо…</p>
+      </article>
+
+      <article class="card lift hot">
+        <h3>Производительность</h3>
+        <div class="big" id="n-fps">—<small>кадр/с</small></div>
+        <canvas class="spark" id="spark" width="520" height="112" aria-label="График кадров"></canvas>
+        <dl class="kv" style="margin-top:6px">
+          <dt>Время кадра</dt><dd id="n-ms">—</dd>
+          <dt>Вызовов отрисовки</dt><dd id="n-draws">—</dd>
+          <dt>Состояние</dt><dd id="n-state">игра не запущена</dd>
+        </dl>
+      </article>
+
+    </div>
+
+  </section>
+
+  <section class="wrap sheet" id="p-set" role="tabpanel" aria-labelledby="t-set" hidden>
+    <div class="grid2">
+      <article class="card">
+        <h3>Профиль видеопамяти</h3>
+        <div class="seg" role="group" aria-label="Профиль видеопамяти">
+          <button class="chipbtn" aria-pressed="false" data-prof="4 ГБ">4 ГБ</button>
+          <button class="chipbtn" aria-pressed="false" data-prof="6 ГБ">6 ГБ</button>
+          <button class="chipbtn" aria-pressed="false" data-prof="8 ГБ">8 ГБ</button>
+          <button class="chipbtn" aria-pressed="false" data-prof="12 ГБ">12 ГБ</button>
+          <button class="chipbtn" aria-pressed="false" data-prof="16 ГБ">16 ГБ</button>
+          <button class="chipbtn" aria-pressed="false" data-prof="24 ГБ">24 ГБ</button>
+          <button class="chipbtn" aria-pressed="true"  data-prof="Авто">Авто</button>
+        </div>
+        <dl class="kv" style="margin-top:14px">
+          <dt>Копии буферов на карте</dt><dd id="s-buf">—</dd>
+          <dt>Окна вне буферов</dt><dd id="s-win">—</dd>
+          <dt>Отбрасывание мип-уровней</dt><dd id="s-mip">—</dd>
+        </dl>
+        <p style="margin:12px 0 0;font-size:12.5px;color:var(--muted)">«Авто» берёт значения по объёму видеопамяти и оперативной памяти этой машины.</p>
+      </article>
+
+      <article class="card">
+        <h3>Запуск</h3>
+        <div class="row">
+          <div class="txt"><b>Генерация кадров DLSS</b><span id="fg-note">Удваивает показываемые кадры.</span><code>-DlssFg</code></div>
+          <button class="sw" role="switch" aria-checked="false" data-key="dlssFg" aria-label="Генерация кадров DLSS"></button>
+        </div>
+        <div class="row">
+          <div class="txt"><b>Прогрев перед запуском</b><span>Переводит шейдеры и строит конвейеры до старта игры. Первый раз долго, дальше быстро.</span><code>-Prewarm</code></div>
+          <button class="sw" role="switch" aria-checked="false" data-key="prewarm" aria-label="Прогрев перед запуском"></button>
+        </div>
+        <div class="row">
+          <div class="txt"><b>Трассировка лучей</b><span>Строит структуры для лучей. На многих сборках даёт чёрный экран — включать на свой страх.</span><code>-RayTracing</code></div>
+          <button class="sw" role="switch" aria-checked="false" data-key="rayTracing" aria-label="Трассировка лучей"></button>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <section class="wrap sheet" id="p-fix" role="tabpanel" aria-labelledby="t-fix" hidden>
+    <div class="fixes">
+      <article class="fix ok"><b>Тёмные блоки на воде</b><span class="chip c-ok">исправлено</span>
+        <p>Два прохода тайлового объёмного света на 32-полосных картах оставляли плитки воды тёмными у катеров, берега и под мостами. Теперь не создаются. <code>water_light_left_out</code></p></article>
+      <article class="fix ok"><b>Кэш компиляции терялся при вылете</b><span class="chip c-ok">исправлено</span>
+        <p>Библиотека сохранялась только при чистом выходе. Теперь раз в десять секунд. <code>VICTORY_LIBRARY_SAVE_S=10</code></p></article>
+      <article class="fix ok"><b>Полный экран вешал картинку</b><span class="chip c-ok">обход</span>
+        <p>Alt+Enter переключает swap chain, а слой не пересоздаёт буферы. Добавлено безрамочное переключение по F11, без участия DXGI.</p></article>
+      <article class="fix part"><b>Пересвет бликов и стекла</b><span class="chip c-part">частично</span>
+        <p>Лучу отражения, не нашедшему геометрии, выдавалась яркость неба — в сотни раз выше яркости комнаты. <code>VICTORY_AMBIENT_SPECULAR</code></p></article>
+      <article class="fix part"><b>Цветная крошка на коже</b><span class="chip c-part">в работе</span>
+        <p>Лицо запекается один раз за сеанс: если текстура уехала недозаполненной, мусор остаётся до конца запуска. <code>VICTORY_TEXTURE_NO_WAIT=0</code></p></article>
+      <article class="fix open"><b>Мозаика на стекле и в воде аквариума</b><span class="chip c-open">открыто</span>
+        <p>Преломление берёт сцену из уменьшенной копии; похоже, читается не тот уровень.</p></article>
+      <article class="fix open"><b>Упор в процессор</b><span class="chip c-open">открыто</span>
+        <p>Время кадра растёт вместе с числом вызовов: около 27 мс постоянных плюс 2,6 мкс на вызов.</p></article>
+    </div>
+  </section>
+
+  <section class="wrap sheet" id="p-log" role="tabpanel" aria-labelledby="t-log" hidden>
+    <article class="card">
+      <h3>Последний запуск</h3>
+      <div class="log" id="log"><div>журнал ещё не прочитан</div></div>
+      <div style="display:flex;gap:9px;margin-top:12px">
+        <button class="ghost" id="reload-log">Обновить</button>
+      </div>
+    </article>
+  </section>
+
+  <section class="wrap sheet" id="p-upd" role="tabpanel" aria-labelledby="t-upd" hidden>
+    <div class="grid2">
+      <article class="card">
+        <h3>Версия лаунчера</h3>
+        <div class="ver"><b id="u-cur">—</b><span class="chip c-info" id="u-chip">не проверялось</span></div>
+        <dl class="kv" style="margin-top:14px">
+          <dt>Последний выпуск</dt><dd id="u-latest">—</dd>
+          <dt>Опубликован</dt><dd id="u-date">—</dd>
+          <dt>Источник</dt><dd id="u-repo">—</dd>
+        </dl>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px">
+          <button class="ghost" id="u-check">Проверить</button>
+          <button class="ghost" id="u-apply" hidden>Обновить и перезапустить</button>
+        </div>
+        <div class="bar idle" id="u-bar" hidden><i></i></div>
+        <p id="u-msg" style="margin:10px 0 0;font-size:12.5px;color:var(--muted)" hidden></p>
+      </article>
+
+      <article class="card">
+        <h3>Что в выпуске</h3>
+        <div id="u-notes" style="font-size:13.5px;color:var(--muted);white-space:pre-wrap;word-break:break-word">Нажмите «Проверить», чтобы увидеть описание последнего выпуска.</div>
+      </article>
+    </div>
+  </section>
+</main>
+
+<footer class="statusbar">
+  <div class="wrap statusbar-in">
+    <span class="pulse" aria-hidden="true"></span>
+    <span id="st-state">готов к запуску</span>
+    <span class="ticker"><span id="tick">слой VIctory · интерфейс работает локально · файлы игры лаунчер не трогает</span></span>
+  </div>
+</footer>
+
+<script>
+(function () {
+  "use strict";
+  var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var $ = function (id) { return document.getElementById(id); };
+  var online = false;
+
+  function api(path, opts) {
+    return fetch(path, opts || {}).then(function (r) {
+      if (!r.ok) throw new Error(r.status);
+      return r.json();
+    });
+  }
+
+  /* tabs */
+  var tabs = Array.prototype.slice.call(document.querySelectorAll(".tab"));
+  var ink = $("ink");
+  function moveInk(b) { if (b) { ink.style.width = b.offsetWidth + "px"; ink.style.transform = "translateX(" + b.offsetLeft + "px)"; } }
+  function select(b) {
+    tabs.forEach(function (t) {
+      var on = t === b;
+      t.setAttribute("aria-selected", on ? "true" : "false");
+      var p = $(t.getAttribute("aria-controls"));
+      if (p) { p.hidden = !on; if (on) { p.classList.remove("rise"); void p.offsetWidth; p.classList.add("rise"); } }
+    });
+    moveInk(b);
+    if (b.id === "t-log") loadLog();
+  }
+  tabs.forEach(function (t) {
+    t.addEventListener("click", function () { select(t); });
+    t.addEventListener("keydown", function (e) {
+      var i = tabs.indexOf(t), n = null;
+      if (e.key === "ArrowRight") n = tabs[(i + 1) % tabs.length];
+      if (e.key === "ArrowLeft") n = tabs[(i - 1 + tabs.length) % tabs.length];
+      if (n) { e.preventDefault(); n.focus(); select(n); }
+    });
+  });
+  moveInk(tabs[0]);
+  window.addEventListener("resize", function () { moveInk(document.querySelector('.tab[aria-selected="true"]')); });
+
+  /* settings */
+  var settings = { profile: "Авто", dlssFg: true, prewarm: true, rayTracing: false, root: "", game: "" };
+
+  function paintSettings() {
+    Array.prototype.forEach.call(document.querySelectorAll(".chipbtn"), function (b) {
+      b.setAttribute("aria-pressed", b.dataset.prof === settings.profile ? "true" : "false");
+    });
+    Array.prototype.forEach.call(document.querySelectorAll(".sw[data-key]"), function (s) {
+      s.setAttribute("aria-checked", settings[s.dataset.key] ? "true" : "false");
+    });
+    $("m-profile").textContent = settings.profile;
+    $("m-fg").textContent = settings.dlssFg ? "DLSS FG" : "без FG";
+    $("f-root").value = settings.root || "";
+    $("f-game").value = settings.game || "";
+  }
+
+  function push() {
+    if (!online) { paintSettings(); return; }
+    api("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(settings)
+    }).then(function (s) { Object.assign(settings, s); paintSettings(); loadHw(); }).catch(function () { paintSettings(); });
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll(".chipbtn"), function (b) {
+    b.addEventListener("click", function () { settings.profile = b.dataset.prof; push(); });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll(".sw[data-key]"), function (s) {
+    s.addEventListener("click", function () {
+      if (s.hasAttribute("disabled")) return;
+      settings[s.dataset.key] = s.getAttribute("aria-checked") !== "true";
+      push();
+    });
+  });
+  function applyFound(d) {
+    if (d.root) { settings.root = d.root; }
+    if (d.game) { settings.game = d.game; }
+    $("f-root").value = settings.root || "";
+    $("f-game").value = settings.game || "";
+    var n = $("detect-notes");
+    n.hidden = false;
+    n.textContent = (d.notes || []).join("; ") || "ничего не найдено";
+    loadHw();
+  }
+  function scan(url, body) {
+    if (!online) { return; }
+    var st = $("paths-state");
+    st.textContent = "ищу…"; st.className = "chip c-info";
+    api(url, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+                  : { method: "POST" })
+      .then(applyFound)
+      .catch(function () { st.textContent = "поиск не удался"; st.className = "chip c-open"; });
+  }
+  $("p-runner").addEventListener("change", function () {
+    settings.runner = $("p-runner").value;
+    push();
+  });
+  $("browse").addEventListener("click", function () { scan("/api/browse", null); });
+  $("getsl").addEventListener("click", function () {
+    var b = $("getsl"), n = $("detect-notes");
+    b.disabled = true; n.hidden = false; n.textContent = "скачиваю Streamline…";
+    api("/api/streamline", { method: "POST" }).then(function (r) {
+      b.disabled = false;
+      n.textContent = r.message + (r.log && r.log.length ? "  —  " + r.log.join(" | ") : "");
+      loadHw();
+    }).catch(function () { b.disabled = false; n.textContent = "не удалось"; });
+  });
+  $("detect").addEventListener("click", function () {
+    scan("/api/detect", { path: $("f-root").value.trim() });
+  });
+  $("savepaths").addEventListener("click", function () {
+    settings.root = $("f-root").value.trim();
+    settings.game = $("f-game").value.trim();
+    push();
+  });
+
+  /* hardware */
+  var profiles = {
+    "4 ГБ":  { buf: 512,  win: 256,  mip: 2 },
+    "6 ГБ":  { buf: 1024, win: 512,  mip: 1 },
+    "8 ГБ":  { buf: 1024, win: 512,  mip: 0 },
+    "12 ГБ": { buf: 2048, win: 1024, mip: 0 },
+    "16 ГБ": { buf: 2048, win: 1024, mip: 0 },
+    "24 ГБ": { buf: 4096, win: 2048, mip: 0 }
+  };
+  function loadHw() {
+    if (!online) return;
+    api("/api/hw").then(function (h) {
+      $("hw-gpu").textContent = h.gpu || "не определена";
+      $("hw-vram").textContent = h.vramGB ? h.vramGB + " ГБ" : "—";
+      $("hw-cpu").textContent = (h.cpu || "—").replace(/\(R\)|\(TM\)|CPU|Processor/g, "").trim();
+      $("hw-cores").textContent = h.cores || "—";
+      $("hw-ram").textContent = h.ramGB ? h.ramGB + " ГБ" : "—";
+      $("hw-bar").style.width = Math.min(100, (h.vramGB / 24) * 100) + "%";
+      $("hw-note").textContent = "подобран профиль " + h.tier + (h.streamline ? ", Streamline найден" : ", Streamline не найден");
+      $("m-exe").textContent = h.exe ? "найден" : "не найден";
+      var eff = settings.profile === "Авто" ? { buf: h.buffers, win: h.windows, mip: h.mipDrop } : profiles[settings.profile];
+      if (eff) {
+        $("s-buf").textContent = eff.buf + " МБ";
+        $("s-win").textContent = eff.win + " МБ";
+        $("s-mip").textContent = eff.mip;
+      }
+      var fgsw = document.querySelector('.sw[data-key="dlssFg"]');
+      if (!h.streamline) {
+        fgsw.setAttribute("disabled", "");
+        $("fg-note").textContent = "Нет библиотек Streamline в папке слоя — переключатель недоступен.";
+      }
+      var sel = $("p-runner");
+      var list = h.runners && h.runners.length ? h.runners : (h.runner ? [h.runner] : []);
+      sel.innerHTML = "";
+      if (!list.length) {
+        sel.appendChild(new Option("не найдено", ""));
+      } else {
+        list.forEach(function (n) { sel.appendChild(new Option(n, n)); });
+        sel.value = h.runner || list[0];
+      }
+      $("p-sl").textContent = h.streamline ? "есть" : "нет";
+      $("getsl").hidden = !!h.streamline || !h.root;
+      $("paths-state").textContent = h.gameOk ? "игра найдена" : "игра не найдена";
+      $("paths-state").className = "chip " + (h.gameOk ? "c-ok" : "c-open");
+    }).catch(function () {});
+  }
+
+  /* sparkline */
+  var cv = $("spark"), ctx = cv.getContext("2d"), pts = [];
+  for (var i = 0; i < 90; i++) pts.push(0);
+  function drawSpark() {
+    var w = cv.width, h = cv.height, lo = 0, hi = 80;
+    ctx.clearRect(0, 0, w, h);
+    ctx.strokeStyle = "#232c42"; ctx.lineWidth = 1;
+    [20, 40, 60].forEach(function (g) {
+      var y = h - ((g - lo) / (hi - lo)) * h;
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    });
+    var grad = ctx.createLinearGradient(0, 0, 0, h);
+    grad.addColorStop(0, "#ff3d8a66"); grad.addColorStop(1, "#ff3d8a00");
+    function trace() {
+      ctx.beginPath();
+      pts.forEach(function (p, i) {
+        var x = (i / (pts.length - 1)) * w, y = h - ((p - lo) / (hi - lo)) * h;
+        i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+      });
+    }
+    trace(); ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath(); ctx.fillStyle = grad; ctx.fill();
+    trace(); ctx.strokeStyle = "#ff3d8a"; ctx.lineWidth = 2; ctx.stroke();
+    var last = pts[pts.length - 1];
+    if (last > 0) {
+      var ly = h - ((last - lo) / (hi - lo)) * h;
+      ctx.beginPath(); ctx.arc(w - 3, ly, 3.4, 0, 6.3); ctx.fillStyle = "#ffd27a"; ctx.fill();
+    }
+  }
+  drawSpark();
+
+  /* status polling */
+  function poll() {
+    if (!online) return;
+    api("/api/status").then(function (s) {
+      if (s.running && s.fps > 0) {
+        pts.push(s.fps); pts.shift(); drawSpark();
+        $("n-fps").firstChild.nodeValue = s.fps.toFixed(0);
+        $("n-ms").textContent = s.ms.toFixed(1) + " мс";
+        $("n-draws").textContent = s.draws.toLocaleString("ru-RU");
+        $("n-state").textContent = "игра идёт";
+        $("st-state").textContent = "игра запущена";
+      } else if (s.running) {
+        $("n-state").textContent = "запускается";
+        $("st-state").textContent = "игра загружается";
+      } else {
+        $("n-state").textContent = "игра не запущена";
+        $("st-state").textContent = "готов к запуску";
+      }
+    }).catch(function () {});
+  }
+
+  /* launch */
+  var play = $("play"), bar = $("bar"), steps = $("steps"), msg = $("launchmsg");
+  var items = Array.prototype.slice.call(steps.querySelectorAll(".step"));
+  play.addEventListener("click", function () {
+    msg.hidden = true;
+    play.disabled = true; play.textContent = "Запуск…";
+    bar.hidden = false; steps.hidden = false;
+    items.forEach(function (s) { s.className = "step"; });
+    items[0].className = "step run";
+    bar.querySelector("i").style.width = "25%";
+
+    if (!online) {
+      setTimeout(function () {
+        items.forEach(function (s) { s.className = "step done"; });
+        bar.querySelector("i").style.width = "100%";
+        play.disabled = false; play.textContent = "Запустить игру";
+        msg.hidden = false; msg.textContent = "Страница открыта без лаунчера — запускать нечем. Откройте через «Запустить лаунчер.cmd».";
+      }, reduce ? 100 : 900);
+      return;
+    }
+
+    api("/api/launch", { method: "POST" }).then(function (r) {
+      items[0].className = "step done";
+      items[1].className = "step done";
+      items[2].className = r.ok ? "step done" : "step";
+      bar.querySelector("i").style.width = r.ok ? "75%" : "0%";
+      if (!r.ok) {
+        play.disabled = false; play.textContent = "Запустить игру";
+        msg.hidden = false; msg.textContent = r.message || "Запуск не удался.";
+        return;
+      }
+      items[3].className = "step run";
+      var tries = 0;
+      var wait = setInterval(function () {
+        tries++;
+        api("/api/status").then(function (s) {
+          if (s.running) {
+            clearInterval(wait);
+            items[3].className = "step done";
+            bar.querySelector("i").style.width = "100%";
+            play.disabled = false; play.textContent = "Запустить игру";
+          } else if (tries > 45) {
+            clearInterval(wait);
+            items[3].className = "step";
+            play.disabled = false; play.textContent = "Запустить игру";
+            msg.hidden = false;
+            msg.textContent = "Окно игры не появилось за 45 секунд. Посмотрите окно запуска — оно осталось открытым, ошибка пака будет там.";
+          }
+        }).catch(function () {});
+      }, 1000);
+    }).catch(function () {
+      play.disabled = false; play.textContent = "Запустить игру";
+      msg.hidden = false; msg.textContent = "Лаунчер не отвечает.";
+    });
+  });
+
+  /* log */
+  function loadLog() {
+    if (!online) return;
+    api("/api/log").then(function (r) {
+      var el = $("log");
+      el.textContent = "";
+      if (!r.lines || !r.lines.length) { el.textContent = "журналов ещё нет"; return; }
+      r.lines.forEach(function (l) {
+        var d = document.createElement("div");
+        d.textContent = l;
+        el.appendChild(d);
+      });
+      el.scrollTop = el.scrollHeight;
+    }).catch(function () {});
+  }
+  $("reload-log").addEventListener("click", loadLog);
+
+  /* updates */
+  var uBar = $("u-bar"), uMsg = $("u-msg"), uApply = $("u-apply"), uCheck = $("u-check");
+  function showUpdate(d) {
+    $("u-cur").textContent = d.current || "—";
+    $("u-latest").textContent = d.latest || "—";
+    $("u-date").textContent = d.published ? d.published.slice(0, 10) : "—";
+    $("u-repo").textContent = settings.updateRepo || "—";
+    $("u-notes").textContent = d.notes && d.notes.trim() ? d.notes.trim() : "Описание не заполнено.";
+    var chip = $("u-chip");
+    if (d.newer) {
+      chip.textContent = "есть обновление"; chip.className = "chip c-part";
+      uApply.hidden = false;
+    } else {
+      chip.textContent = "актуальна"; chip.className = "chip c-ok";
+      uApply.hidden = true;
+    }
+  }
+  uCheck.addEventListener("click", function () {
+    if (!online) { uMsg.hidden = false; uMsg.textContent = "Страница открыта без лаунчера."; return; }
+    uCheck.disabled = true; uBar.hidden = false; uMsg.hidden = true;
+    api("/api/update").then(function (d) {
+      uBar.hidden = true; uCheck.disabled = false;
+      if (!d.ok) { uMsg.hidden = false; uMsg.textContent = d.message; return; }
+      showUpdate(d);
+    }).catch(function () {
+      uBar.hidden = true; uCheck.disabled = false;
+      uMsg.hidden = false; uMsg.textContent = "Проверка не удалась.";
+    });
+  });
+  uApply.addEventListener("click", function () {
+    uApply.disabled = true; uBar.hidden = false; uMsg.hidden = true;
+    api("/api/update/apply", { method: "POST" }).then(function (r) {
+      uBar.hidden = true; uApply.disabled = false;
+      uMsg.hidden = false; uMsg.textContent = r.message;
+      if (r.ok) { setTimeout(function () { window.close(); }, 2500); }
+    }).catch(function () {
+      uBar.hidden = true; uApply.disabled = false;
+      uMsg.hidden = false; uMsg.textContent = "Обновление не удалось.";
+    });
+  });
+
+  /* quit */
+  $("quit").addEventListener("click", function () {
+    if (online) { api("/api/quit", { method: "POST" }).catch(function () {}); }
+    setTimeout(function () { window.close(); }, 250);
+  });
+
+  /* boot */
+  api("/api/settings").then(function (s) {
+    online = true;
+    Object.assign(settings, s);
+    $("conn").textContent = "лаунчер подключён";
+    $("conn").className = "pill p-ok";
+    paintSettings();
+    loadHw();
+    poll();
+    setInterval(poll, 1000);
+  }).catch(function () {
+    online = false;
+    $("conn").textContent = "режим просмотра";
+    $("conn").className = "pill p-warn";
+    $("hw-note").textContent = "страница открыта без лаунчера: данные не читаются";
+    $("m-exe").textContent = "—";
+    paintSettings();
+  });
+})();
+</script>
+</body>
+</html>

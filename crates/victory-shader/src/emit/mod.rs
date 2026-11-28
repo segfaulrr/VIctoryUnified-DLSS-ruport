@@ -880,6 +880,20 @@ fn emit_forms(
                     | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
                     | [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6]
             );
+        // The five digests above are of GTA VI 1.0.2.1. Another build of the title has
+        // other digests, and its two tiled volumetric programs are then dropped (no
+        // volumetric light or fog on NVIDIA, as above). Their name does not change between
+        // builds, so take them by it as well; the programs that lost the card in runs
+        // 121-124 are particle ones and are not named here.
+        const TILED_VOLUMETRICS: &[u8] = b"CS_TransmissionVolumetrics_Tiled";
+        let named_volumetrics = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+            && c.parts.iter().any(|part| {
+                part.data.windows(TILED_VOLUMETRICS.len()).any(|w| w == TILED_VOLUMETRICS)
+            });
+        if named_volumetrics && !scene_kernel {
+            eprintln!("WAVE64-WIDE: a tiled volumetric-light program taken by name (its digest is not one of the five)");
+        }
+        let scene_kernel = scene_kernel || named_volumetrics;
         let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions

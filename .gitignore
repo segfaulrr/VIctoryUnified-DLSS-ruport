@@ -85,3 +85,7 @@ Thumbs.db
 game-folder.txt
 /runs/
 /run.log
+*.bak-*
+runs/
+launcher/launcher-state.json
+launcher/launcher.log
