@@ -805,6 +805,95 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64) {
     }
 }
 
+// Opt-in cache of immutable allocation requirements, not resources or addresses.
+// A device reference is retained while its thread-local cache exists, so an old
+// device pointer cannot be recycled into a false cache hit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct TextureAllocationKey {
+    dimension: i32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth: u16,
+    mips: u16,
+    format: i32,
+    samples: u32,
+    quality: u32,
+    layout: i32,
+    flags: i32,
+}
+
+impl From<&D3D12_RESOURCE_DESC> for TextureAllocationKey {
+    fn from(d: &D3D12_RESOURCE_DESC) -> Self {
+        Self {
+            dimension: d.Dimension.0,
+            alignment: d.Alignment,
+            width: d.Width,
+            height: d.Height,
+            depth: d.DepthOrArraySize,
+            mips: d.MipLevels,
+            format: d.Format.0,
+            samples: d.SampleDesc.Count,
+            quality: d.SampleDesc.Quality,
+            layout: d.Layout.0,
+            flags: d.Flags.0,
+        }
+    }
+}
+
+const ALLOCATION_CACHE_LIMIT: usize = 4096;
+
+#[derive(Default)]
+struct TextureAllocationCache {
+    entries: std::collections::HashMap<TextureAllocationKey, (u64, u64)>,
+}
+
+impl TextureAllocationCache {
+    fn remember(&mut self, key: TextureAllocationKey, info: (u64, u64)) {
+        if info.0 == u64::MAX || info.0 == 0 || !info.1.is_power_of_two() {
+            return;
+        }
+        if self.entries.len() >= ALLOCATION_CACHE_LIMIT && !self.entries.contains_key(&key) {
+            self.entries.clear();
+        }
+        self.entries.insert(key, info);
+    }
+}
+
+thread_local! {
+    static TEXTURE_ALLOCATION_CACHE: std::cell::RefCell<Option<(ID3D12Device, TextureAllocationCache)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn texture_allocation_info(device: &ID3D12Device, d: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_ALLOCATION_INFO {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TEXTURE_ALLOCATION_CACHE").is_some_and(|v| v == "1");
+        tracing::info!(enabled = on, "texture allocation requirements cache");
+        on
+    });
+    let query = || unsafe { device.GetResourceAllocationInfo(0, &[*d]) };
+    if !enabled {
+        return query();
+    }
+    let key = TextureAllocationKey::from(d);
+    TEXTURE_ALLOCATION_CACHE.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return query() };
+        if slot.as_ref().is_none_or(|(owner, _)| owner.as_raw() != device.as_raw()) {
+            *slot = Some((device.clone(), TextureAllocationCache::default()));
+        }
+        let Some((_, cache)) = slot.as_mut() else { return query() };
+        if let Some(&(size, alignment)) = cache.entries.get(&key) {
+            return D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: size, Alignment: alignment };
+        }
+        let info = query();
+        if d.Alignment == 0 || info.Alignment == d.Alignment {
+            cache.remember(key, (info.SizeInBytes, info.Alignment));
+        }
+        info
+    })
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
@@ -824,13 +913,12 @@ pub(crate) unsafe fn texture(
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
     d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
-    // SAFETY: plain queries.
-    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+    let mut info = texture_allocation_info(device, &d);
     // Zero requests the device default. The returned alignment is its
     // concrete value (normally 64 KiB), already valid for this descriptor.
     if info.SizeInBytes == u64::MAX || (d.Alignment != 0 && info.Alignment != d.Alignment) {
         d.Alignment = 0;
-        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+        info = texture_allocation_info(device, &d);
     }
     if info.SizeInBytes == u64::MAX {
         return None;
@@ -910,6 +998,57 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_allocation_key_covers_every_descriptor_field() {
+        let d = D3D12_RESOURCE_DESC::default();
+        let key = TextureAllocationKey::from(&d);
+        let variants = [
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, ..d },
+            D3D12_RESOURCE_DESC { Alignment: 4096, ..d },
+            D3D12_RESOURCE_DESC { Width: 128, ..d },
+            D3D12_RESOURCE_DESC { Height: 128, ..d },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..d },
+            D3D12_RESOURCE_DESC { MipLevels: 2, ..d },
+            D3D12_RESOURCE_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                ..d
+            },
+            D3D12_RESOURCE_DESC {
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..d
+            },
+            D3D12_RESOURCE_DESC {
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 0, Quality: 1 },
+                ..d
+            },
+            D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..d },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..d },
+        ];
+        for variant in variants {
+            assert_ne!(TextureAllocationKey::from(&variant), key);
+        }
+    }
+
+    #[test]
+    fn texture_allocation_cache_is_bounded_and_does_not_cache_errors() {
+        let mut cache = TextureAllocationCache::default();
+        let mut d = D3D12_RESOURCE_DESC::default();
+        let key = TextureAllocationKey::from(&d);
+        for info in [(u64::MAX, 65536), (0, 65536), (65536, 0), (65536, 3)] {
+            cache.remember(key, info);
+        }
+        assert!(cache.entries.is_empty());
+        cache.remember(key, (65536, 65536));
+        assert_eq!(cache.entries.get(&key), Some(&(65536, 65536)));
+        for i in 1..=ALLOCATION_CACHE_LIMIT {
+            d.Width = i as u64;
+            cache.remember(TextureAllocationKey::from(&d), (65536, 65536));
+            assert!(cache.entries.len() <= ALLOCATION_CACHE_LIMIT);
+        }
+        assert!(!cache.entries.contains_key(&key));
+        assert_eq!(cache.entries.len(), 1);
+    }
 
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {
