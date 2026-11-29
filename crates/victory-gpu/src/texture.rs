@@ -1773,6 +1773,28 @@ impl Staging {
                 })
                 .collect()
         });
+        static TOLD: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        TOLD.get_or_init(|| {
+            tracing::info!(
+                pairs = asked.len(),
+                "VICTORY_GLYPH_SWAP was read; the pictures seen are reported below"
+            );
+        });
+        if !asked.is_empty() {
+            static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> =
+                std::sync::Mutex::new(None);
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.get_or_insert_with(Default::default).insert(hash) {
+                let f = self.footprints.first().map(|f| f.Footprint);
+                tracing::info!(
+                    hash = format!("{hash:016x}"),
+                    width = f.map(|f| f.Width),
+                    height = f.map(|f| f.Height),
+                    format = f.map(|f| f.Format.0),
+                    "a small picture was seen"
+                );
+            }
+        }
         let Some(&(_, shape)) = asked.iter().find(|(h, _)| *h == hash) else { return };
         for (footprint, &rows) in self.footprints.iter().zip(&self.rows) {
             let f = footprint.Footprint;
