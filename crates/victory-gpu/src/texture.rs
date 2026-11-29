@@ -1717,7 +1717,100 @@ impl Staging {
                 return;
             }
         }
+        self.dump_small();
     }
+
+    /// `VICTORY_GLYPH_DUMP=<folder>`: writes every small texture detiled
+    /// here once, so the pictures a title draws its button prompts with can
+    /// be found and, later, replaced. Pixels of 8 bits a channel go in as a
+    /// `.bmp` anyone can open; the others as a `.bin` of the bytes as they
+    /// are, with the format's number in the name. The name's last part is
+    /// the digest of those bytes, which names the picture from then on.
+    fn dump_small(&self) {
+        static FOLDER: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        let folder = FOLDER.get_or_init(|| {
+            let folder = std::env::var_os("VICTORY_GLYPH_DUMP").map(std::path::PathBuf::from)?;
+            std::fs::create_dir_all(&folder).ok()?;
+            Some(folder)
+        });
+        let Some(folder) = folder.as_ref() else { return };
+        let Some(footprint) = self.footprints.first() else { return };
+        let Some(&rows) = self.rows.first() else { return };
+        let f = footprint.Footprint;
+        // A button's picture is small and flat. Anything larger is a scene's.
+        if f.Width == 0 || f.Width > 128 || f.Height > 128 || f.Depth != 1 {
+            return;
+        }
+        let pitch = f.RowPitch as usize;
+        let len = (pitch * rows as usize).min(self.bytes.saturating_sub(footprint.Offset) as usize);
+        if len == 0 {
+            return;
+        }
+        // SAFETY: the first subresource's part of the mapped staging buffer,
+        // written just above.
+        let linear = unsafe { std::slice::from_raw_parts(self.data.add(footprint.Offset as usize), len) };
+        if linear.iter().all(|&b| b == 0) {
+            return;
+        }
+        let hash = digest(linear).0 as u64;
+        let eight_bit = matches!(f.Format.0, 28 | 29 | 87 | 88);
+        let name = format!(
+            "{}x{}-f{}-{hash:016x}.{}",
+            f.Width,
+            f.Height,
+            f.Format.0,
+            if eight_bit { "bmp" } else { "bin" }
+        );
+        let path = folder.join(name);
+        if path.exists() {
+            return;
+        }
+        let written = if eight_bit {
+            bitmap(linear, f.Width, f.Height, pitch, f.Format.0 == 28 || f.Format.0 == 29)
+                .and_then(|bmp| std::fs::write(&path, bmp).ok())
+        } else {
+            std::fs::write(&path, linear).ok()
+        };
+        if written.is_some() {
+            tracing::info!(picture = %path.display(), "a small texture was written out (VICTORY_GLYPH_DUMP)");
+        }
+    }
+}
+
+/// A 32-bit bottom-up bitmap of `linear`, whose rows are `pitch` bytes of
+/// four-channel pixels; `swap`: they are red first, which a bitmap wants
+/// blue first.
+fn bitmap(linear: &[u8], width: u32, height: u32, pitch: usize, swap: bool) -> Option<Vec<u8>> {
+    let (w, h) = (width as usize, height.max(1) as usize);
+    let pixels = w.checked_mul(h)?.checked_mul(4)?;
+    if linear.len() < pitch * h || pitch < w * 4 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(54 + pixels);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&((54 + pixels) as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    for _ in 0..6 {
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
+    for y in (0..h).rev() {
+        let row = &linear[y * pitch..][..w * 4];
+        for pixel in row.chunks_exact(4) {
+            let [r, g, b, a] = [pixel[0], pixel[1], pixel[2], pixel[3]];
+            if swap {
+                out.extend_from_slice(&[b, g, r, a]);
+            } else {
+                out.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Lets go of a title texture's staging buffer (lists that recorded an
