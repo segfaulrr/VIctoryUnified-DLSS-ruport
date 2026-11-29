@@ -1754,18 +1754,27 @@ impl Staging {
         }
         let hash = digest(linear).0 as u64;
         let eight_bit = matches!(f.Format.0, 28 | 29 | 87 | 88);
+        // BC1 and BC3 are unpacked here so the picture can be looked at;
+        // the others go in as their bytes.
+        let blocks = matches!(f.Format.0, 70..=72 | 76..=78).then(|| {
+            unpacked(linear, f.Width, f.Height, pitch, f.Format.0 >= 76)
+        });
+        let viewable = eight_bit || blocks.as_ref().is_some_and(Option::is_some);
         let name = format!(
             "{}x{}-f{}-{hash:016x}.{}",
             f.Width,
             f.Height,
             f.Format.0,
-            if eight_bit { "bmp" } else { "bin" }
+            if viewable { "bmp" } else { "bin" }
         );
         let path = folder.join(name);
         if path.exists() {
             return;
         }
-        let written = if eight_bit {
+        let written = if let Some(Some(rgba)) = blocks {
+            bitmap(&rgba, f.Width, f.Height, f.Width as usize * 4, true)
+                .and_then(|bmp| std::fs::write(&path, bmp).ok())
+        } else if eight_bit {
             bitmap(linear, f.Width, f.Height, pitch, f.Format.0 == 28 || f.Format.0 == 29)
                 .and_then(|bmp| std::fs::write(&path, bmp).ok())
         } else {
@@ -1775,6 +1784,102 @@ impl Staging {
             tracing::info!(picture = %path.display(), "a small texture was written out (VICTORY_GLYPH_DUMP)");
         }
     }
+}
+
+/// The pixels of a BC1 or BC3 picture (`alpha`: BC3, whose blocks are
+/// sixteen bytes and carry their own alpha), as rows of `width` pixels of
+/// red, green, blue and alpha. `None` if the bytes are too few.
+fn unpacked(linear: &[u8], width: u32, height: u32, pitch: usize, alpha: bool) -> Option<Vec<u8>> {
+    let (w, h) = (width as usize, height.max(1) as usize);
+    let (across, down) = (w.div_ceil(4), h.div_ceil(4));
+    let block = if alpha { 16 } else { 8 };
+    if pitch < across * block || linear.len() < pitch * down {
+        return None;
+    }
+    let mut out = vec![0u8; w * h * 4];
+    for by in 0..down {
+        for bx in 0..across {
+            let at = by * pitch + bx * block;
+            let colour = &linear[at + block - 8..at + block];
+            let ends = [
+                u16::from_le_bytes([colour[0], colour[1]]),
+                u16::from_le_bytes([colour[2], colour[3]]),
+            ];
+            let rgb = |c: u16| {
+                let (r, g, b) = ((c >> 11) & 0x1F, (c >> 5) & 0x3F, c & 0x1F);
+                [
+                    ((r * 255 + 15) / 31) as u8,
+                    ((g * 255 + 31) / 63) as u8,
+                    ((b * 255 + 15) / 31) as u8,
+                ]
+            };
+            let (c0, c1) = (rgb(ends[0]), rgb(ends[1]));
+            let mix = |a: u8, b: u8, parts: (u32, u32)| {
+                ((u32::from(a) * parts.0 + u32::from(b) * parts.1) / (parts.0 + parts.1)) as u8
+            };
+            let four = alpha || ends[0] > ends[1];
+            let table = [
+                c0,
+                c1,
+                if four {
+                    [mix(c0[0], c1[0], (2, 1)), mix(c0[1], c1[1], (2, 1)), mix(c0[2], c1[2], (2, 1))]
+                } else {
+                    [mix(c0[0], c1[0], (1, 1)), mix(c0[1], c1[1], (1, 1)), mix(c0[2], c1[2], (1, 1))]
+                },
+                if four {
+                    [mix(c0[0], c1[0], (1, 2)), mix(c0[1], c1[1], (1, 2)), mix(c0[2], c1[2], (1, 2))]
+                } else {
+                    [0, 0, 0]
+                },
+            ];
+            let bits = u32::from_le_bytes([colour[4], colour[5], colour[6], colour[7]]);
+            // BC3's alpha: two ends and three bits a texel.
+            let alphas = alpha.then(|| {
+                let (a0, a1) = (linear[at], linear[at + 1]);
+                let mut table = [a0, a1, 0, 0, 0, 0, 0, 0];
+                for (i, slot) in table.iter_mut().enumerate().skip(2) {
+                    let i = i as u32 - 1;
+                    *slot = if a0 > a1 {
+                        mix(a0, a1, (7 - i, i))
+                    } else if i < 5 {
+                        mix(a0, a1, (5 - i, i))
+                    } else if i == 5 {
+                        0
+                    } else {
+                        255
+                    };
+                }
+                let mut indices = 0u64;
+                for (i, &byte) in linear[at + 2..at + 8].iter().enumerate() {
+                    indices |= u64::from(byte) << (8 * i);
+                }
+                (table, indices)
+            });
+            for y in 0..4 {
+                for x in 0..4 {
+                    let (px, py) = (bx * 4 + x, by * 4 + y);
+                    if px >= w || py >= h {
+                        continue;
+                    }
+                    let texel = y * 4 + x;
+                    let colour = table[(bits >> (2 * texel) & 3) as usize];
+                    let a = match &alphas {
+                        Some((table, indices)) => table[(indices >> (3 * texel) & 7) as usize],
+                        None => {
+                            if !four && bits >> (2 * texel) & 3 == 3 {
+                                0
+                            } else {
+                                255
+                            }
+                        }
+                    };
+                    let at = (py * w + px) * 4;
+                    out[at..at + 4].copy_from_slice(&[colour[0], colour[1], colour[2], a]);
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 /// A 32-bit bottom-up bitmap of `linear`, whose rows are `pitch` bytes of
