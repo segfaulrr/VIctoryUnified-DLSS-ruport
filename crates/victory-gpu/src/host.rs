@@ -4099,6 +4099,7 @@ mod card_steps;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
+mod padhints;
 mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
@@ -9965,6 +9966,8 @@ struct Presenter {
     sl_active_swapchain: bool,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+    /// The legend of a Sony pad's buttons (`VICTORY_PAD_HINTS`).
+    hints: padhints::Hints,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -10678,6 +10681,7 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
+            p.hints.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -10834,6 +10838,7 @@ impl Host {
                 sl_active_swapchain,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
+                hints: padhints::Hints::new(),
             })
         }
     }
