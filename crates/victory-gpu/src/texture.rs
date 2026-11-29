@@ -1745,7 +1745,10 @@ impl Staging {
         if linear.iter().all(|&b| b == 0) {
             return;
         }
-        let hash = digest(linear).0 as u64;
+        // Only the picture's own bytes: each row of the staging buffer is
+        // padded to its pitch, and that padding keeps whatever the buffer
+        // held before, which differs from run to run.
+        let hash = digest(&tight(linear, pitch, rows, &f)).0 as u64;
         self.dump_small(hash, linear, &f, pitch);
         self.swap_shape(hash);
     }
@@ -1876,6 +1879,30 @@ impl Staging {
             tracing::info!(picture = %path.display(), "a small texture was written out (VICTORY_GLYPH_DUMP)");
         }
     }
+}
+
+/// A picture's own bytes, row by row, without the padding each row of the
+/// staging buffer carries up to its pitch.
+fn tight(linear: &[u8], pitch: usize, rows: u32, f: &D3D12_SUBRESOURCE_FOOTPRINT) -> Vec<u8> {
+    let block = match f.Format.0 {
+        // BC1, BC4: eight bytes a block of four by four.
+        70..=72 | 79..=81 => Some(8),
+        // BC2, BC3, BC5, BC6H, BC7: sixteen.
+        73..=78 | 82..=84 | 94..=99 => Some(16),
+        _ => None,
+    };
+    let wide = match (block, f.Format.0) {
+        (Some(block), _) => (f.Width as usize).div_ceil(4) * block,
+        (None, 28 | 29 | 87 | 88) => f.Width as usize * 4,
+        // An unknown format keeps its rows whole.
+        (None, _) => pitch,
+    };
+    let wide = wide.min(pitch);
+    let mut out = Vec::with_capacity(wide * rows as usize);
+    for row in linear.chunks(pitch).take(rows as usize) {
+        out.extend_from_slice(&row[..wide.min(row.len())]);
+    }
+    out
 }
 
 /// A face button of a Sony pad, drawn here because a title built for
