@@ -1758,13 +1758,12 @@ impl Staging {
     /// `triangle`, white on nothing, so a title's own button prompts show a
     /// Sony pad's buttons instead of its console's.
     fn swap_shape(&self, hash: u64) {
-        static ASKED: std::sync::OnceLock<Vec<(u64, Shape)>> = std::sync::OnceLock::new();
+        static ASKED: std::sync::OnceLock<Vec<(Which, Shape)>> = std::sync::OnceLock::new();
         let asked = ASKED.get_or_init(|| {
             let Ok(text) = std::env::var("VICTORY_GLYPH_SWAP") else { return Vec::new() };
             text.split(',')
                 .filter_map(|pair| {
-                    let (hash, shape) = pair.split_once('=')?;
-                    let hash = u64::from_str_radix(hash.trim(), 16).ok()?;
+                    let (which, shape) = pair.split_once('=')?;
                     let shape = match shape.trim().to_ascii_lowercase().as_str() {
                         "cross" => Shape::Cross,
                         "circle" => Shape::Circle,
@@ -1772,7 +1771,7 @@ impl Staging {
                         "triangle" => Shape::Triangle,
                         _ => return None,
                     };
-                    Some((hash, shape))
+                    Some((Which::read(which.trim())?, shape))
                 })
                 .collect()
         });
@@ -1798,7 +1797,15 @@ impl Staging {
                 );
             }
         }
-        let Some(&(_, shape)) = asked.iter().find(|(h, _)| *h == hash) else { return };
+        let first = self.footprints.first().map(|f| f.Footprint);
+        let Some(&(_, shape)) = asked.iter().find(|(which, _)| match *which {
+            Which::Digest(wanted) => wanted == hash,
+            Which::Shaped(width, height, format) => first.is_some_and(|f| {
+                f.Width == width && f.Height == height && f.Format.0 == format
+            }),
+        }) else {
+            return;
+        };
         for (footprint, &rows) in self.footprints.iter().zip(&self.rows) {
             let f = footprint.Footprint;
             if f.Depth != 1 || f.Width == 0 || f.Height == 0 {
@@ -1903,6 +1910,27 @@ fn tight(linear: &[u8], pitch: usize, rows: u32, f: &D3D12_SUBRESOURCE_FOOTPRINT
         out.extend_from_slice(&row[..wide.min(row.len())]);
     }
     out
+}
+
+/// Which pictures a swap is for: one by its digest, or every one of a size
+/// and format (`64x64f98`), for when the digest is not known yet.
+#[derive(Clone, Copy)]
+enum Which {
+    Digest(u64),
+    Shaped(u32, u32, i32),
+}
+
+impl Which {
+    fn read(text: &str) -> Option<Which> {
+        if let Some((size, format)) = text.split_once('f')
+            && let Some((width, height)) = size.split_once('x')
+            && let (Ok(width), Ok(height), Ok(format)) =
+                (width.parse(), height.parse(), format.parse())
+        {
+            return Some(Which::Shaped(width, height, format));
+        }
+        u64::from_str_radix(text, 16).ok().map(Which::Digest)
+    }
 }
 
 /// A face button of a Sony pad, drawn here because a title built for
