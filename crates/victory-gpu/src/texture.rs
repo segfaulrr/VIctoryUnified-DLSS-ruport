@@ -1717,8 +1717,9 @@ impl Staging {
                 return;
             }
         }
-        self.dump_small();
+        self.after_detile();
     }
+
 
     /// `VICTORY_GLYPH_DUMP=<folder>`: writes every small texture detiled
     /// here once, so the pictures a title draws its button prompts with can
@@ -1726,18 +1727,10 @@ impl Staging {
     /// `.bmp` anyone can open; the others as a `.bin` of the bytes as they
     /// are, with the format's number in the name. The name's last part is
     /// the digest of those bytes, which names the picture from then on.
-    fn dump_small(&self) {
-        static FOLDER: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-        let folder = FOLDER.get_or_init(|| {
-            let folder = std::env::var_os("VICTORY_GLYPH_DUMP").map(std::path::PathBuf::from)?;
-            std::fs::create_dir_all(&folder).ok()?;
-            Some(folder)
-        });
-        let Some(folder) = folder.as_ref() else { return };
+    fn after_detile(&self) {
         let Some(footprint) = self.footprints.first() else { return };
         let Some(&rows) = self.rows.first() else { return };
         let f = footprint.Footprint;
-        // A button's picture is small and flat. Anything larger is a scene's.
         if f.Width == 0 || f.Width > 128 || f.Height > 128 || f.Depth != 1 {
             return;
         }
@@ -1753,6 +1746,83 @@ impl Staging {
             return;
         }
         let hash = digest(linear).0 as u64;
+        self.dump_small(hash, linear, &f, pitch);
+        self.swap_shape(hash);
+    }
+
+    /// `VICTORY_GLYPH_SWAP=<hash>=<shape>,...`: the picture whose digest is
+    /// `hash` is drawn over with one of `cross`, `circle`, `square` or
+    /// `triangle`, white on nothing, so a title's own button prompts show a
+    /// Sony pad's buttons instead of its console's.
+    fn swap_shape(&self, hash: u64) {
+        static ASKED: std::sync::OnceLock<Vec<(u64, Shape)>> = std::sync::OnceLock::new();
+        let asked = ASKED.get_or_init(|| {
+            let Ok(text) = std::env::var("VICTORY_GLYPH_SWAP") else { return Vec::new() };
+            text.split(',')
+                .filter_map(|pair| {
+                    let (hash, shape) = pair.split_once('=')?;
+                    let hash = u64::from_str_radix(hash.trim(), 16).ok()?;
+                    let shape = match shape.trim().to_ascii_lowercase().as_str() {
+                        "cross" => Shape::Cross,
+                        "circle" => Shape::Circle,
+                        "square" => Shape::Square,
+                        "triangle" => Shape::Triangle,
+                        _ => return None,
+                    };
+                    Some((hash, shape))
+                })
+                .collect()
+        });
+        let Some(&(_, shape)) = asked.iter().find(|(h, _)| *h == hash) else { return };
+        for (footprint, &rows) in self.footprints.iter().zip(&self.rows) {
+            let f = footprint.Footprint;
+            if f.Depth != 1 || f.Width == 0 || f.Height == 0 {
+                continue;
+            }
+            let pitch = f.RowPitch as usize;
+            let len =
+                (pitch * rows as usize).min(self.bytes.saturating_sub(footprint.Offset) as usize);
+            if len == 0 {
+                continue;
+            }
+            // SAFETY: this subresource's part of the mapped staging buffer.
+            let linear = unsafe {
+                std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
+            };
+            let mask = shape.mask(f.Width, f.Height);
+            match f.Format.0 {
+                // Four channels of eight bits: white where the shape is.
+                28 | 29 | 87 | 88 => {
+                    for (y, row) in linear.chunks_exact_mut(pitch).enumerate() {
+                        for (x, pixel) in row.chunks_exact_mut(4).take(f.Width as usize).enumerate()
+                        {
+                            let on = mask[y * f.Width as usize + x];
+                            pixel.fill(if on { 0xFF } else { 0 });
+                        }
+                    }
+                }
+                // BC7: one block of mode 6 a time, black to white.
+                97..=99 => bc7_mode6(&mask, f.Width, f.Height, linear, pitch),
+                _ => {}
+            }
+        }
+        tracing::info!(hash = format!("{hash:016x}"), ?shape, "a button's picture was drawn over");
+    }
+
+    fn dump_small(
+        &self,
+        hash: u64,
+        linear: &[u8],
+        f: &D3D12_SUBRESOURCE_FOOTPRINT,
+        pitch: usize,
+    ) {
+        static FOLDER: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        let folder = FOLDER.get_or_init(|| {
+            let folder = std::env::var_os("VICTORY_GLYPH_DUMP").map(std::path::PathBuf::from)?;
+            std::fs::create_dir_all(&folder).ok()?;
+            Some(folder)
+        });
+        let Some(folder) = folder.as_ref() else { return };
         let eight_bit = matches!(f.Format.0, 28 | 29 | 87 | 88);
         // BC1 and BC3 are unpacked here so the picture can be looked at;
         // the others go in as their bytes.
@@ -1782,6 +1852,124 @@ impl Staging {
         };
         if written.is_some() {
             tracing::info!(picture = %path.display(), "a small texture was written out (VICTORY_GLYPH_DUMP)");
+        }
+    }
+}
+
+/// A face button of a Sony pad, drawn here because a title built for
+/// another console has no picture of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Cross,
+    Circle,
+    Square,
+    Triangle,
+}
+
+impl Shape {
+    /// Where the shape's lines are in a picture that size, one place a
+    /// pixel, row by row.
+    fn mask(self, width: u32, height: u32) -> Vec<bool> {
+        let (w, h) = (width.max(1) as f32, height.max(1) as f32);
+        let least = w.min(h);
+        let thick = (least / 10.0).max(1.0);
+        let margin = least / 5.0;
+        let (cx, cy) = (w / 2.0, h / 2.0);
+        let radius = least / 2.0 - margin;
+        // The distance from a point to a line between two others.
+        let to_line = |p: (f32, f32), a: (f32, f32), b: (f32, f32)| {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len = (dx * dx + dy * dy).max(1e-6);
+            let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len).clamp(0.0, 1.0);
+            let (qx, qy) = (a.0 + t * dx, a.1 + t * dy);
+            ((p.0 - qx).powi(2) + (p.1 - qy).powi(2)).sqrt()
+        };
+        let mut out = vec![false; (width.max(1) * height.max(1)) as usize];
+        for y in 0..height.max(1) {
+            for x in 0..width.max(1) {
+                let p = (x as f32 + 0.5, y as f32 + 0.5);
+                let on = match self {
+                    Shape::Cross => {
+                        let r = radius * 0.85;
+                        to_line(p, (cx - r, cy - r), (cx + r, cy + r)) <= thick / 2.0
+                            || to_line(p, (cx + r, cy - r), (cx - r, cy + r)) <= thick / 2.0
+                    }
+                    Shape::Circle => {
+                        let d = ((p.0 - cx).powi(2) + (p.1 - cy).powi(2)).sqrt();
+                        (d - radius).abs() <= thick / 2.0
+                    }
+                    Shape::Square => {
+                        let r = radius * 0.8;
+                        let (dx, dy) = ((p.0 - cx).abs(), (p.1 - cy).abs());
+                        dx <= r + thick / 2.0
+                            && dy <= r + thick / 2.0
+                            && (dx >= r - thick / 2.0 || dy >= r - thick / 2.0)
+                    }
+                    Shape::Triangle => {
+                        let r = radius;
+                        let top = (cx, cy - r);
+                        let left = (cx - r * 0.9, cy + r * 0.7);
+                        let right = (cx + r * 0.9, cy + r * 0.7);
+                        to_line(p, top, left) <= thick / 2.0
+                            || to_line(p, top, right) <= thick / 2.0
+                            || to_line(p, left, right) <= thick / 2.0
+                    }
+                };
+                out[(y * width.max(1) + x) as usize] = on;
+            }
+        }
+        out
+    }
+}
+
+/// Writes `mask` over a BC7 picture as blocks of mode 6: one pair of ends,
+/// black and clear against white, and four bits a place. Mode 6 is the one
+/// mode that needs no partition, so a two-colour picture goes in exactly.
+fn bc7_mode6(mask: &[bool], width: u32, height: u32, out: &mut [u8], pitch: usize) {
+    let (w, h) = (width as usize, height.max(1) as usize);
+    let (across, down) = (w.div_ceil(4), h.div_ceil(4));
+    for by in 0..down {
+        for bx in 0..across {
+            let at = by * pitch + bx * 16;
+            if out.len() < at + 16 {
+                return;
+            }
+            let mut on = [false; 16];
+            for y in 0..4 {
+                for x in 0..4 {
+                    let (px, py) = (bx * 4 + x, by * 4 + y);
+                    on[y * 4 + x] = px < w && py < h && mask[py * w + px];
+                }
+            }
+            // The first place keeps three bits, so its high bit is always 0:
+            // when it is to be white, the ends swap instead.
+            let flip = on[0];
+            let mut bits = [0u8; 16];
+            let mut cursor = 0usize;
+            let mut put = |value: u32, count: u32, cursor: &mut usize| {
+                for i in 0..count {
+                    if value >> i & 1 != 0 {
+                        bits[*cursor / 8] |= 1 << (*cursor % 8);
+                    }
+                    *cursor += 1;
+                }
+            };
+            // Mode 6: six zeroes and a one.
+            put(1 << 6, 7, &mut cursor);
+            // Red, green, blue and alpha of both ends, seven bits each.
+            let (low, high) = if flip { (127, 0) } else { (0, 127) };
+            for _ in 0..4 {
+                put(low, 7, &mut cursor);
+                put(high, 7, &mut cursor);
+            }
+            // The ends' last bit each: 0 makes 0, 1 makes 255.
+            put(u32::from(flip), 1, &mut cursor);
+            put(u32::from(!flip), 1, &mut cursor);
+            for (i, &white) in on.iter().enumerate() {
+                let index = if white != flip { 15 } else { 0 };
+                put(index, if i == 0 { 3 } else { 4 }, &mut cursor);
+            }
+            out[at..at + 16].copy_from_slice(&bits);
         }
     }
 }
