@@ -11,9 +11,13 @@
 //!
 //! The transforms themselves are not computed: the hardware takes impulse
 //! responses already in its own partitioned frequency-domain layout, which
-//! is not known. Outputs are silence, so reverb returns are dry.
-// shortcut: no convolution or block transform; outputs are zeros. Needs the
-// coprocessor's impulse response and spectrum layouts to do better.
+//! is not known. Outputs are silence, so a voice routed through an effect
+//! bus (a telephone's band pass, a television's room, a reverb send) is
+//! never heard. `VICTORY_DSP_PASSTHROUGH=1` writes the input block to the
+//! output instead, with the command's gains, so those voices are heard dry.
+// shortcut: no convolution or block transform; outputs are zeros, or the
+// input when asked for. Needs the coprocessor's impulse response and
+// spectrum layouts to do better.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -195,7 +199,15 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Completes the command at once: its output block is silence.
+/// Whether the input block is written to the output instead of silence
+/// (`VICTORY_DSP_PASSTHROUGH=1`).
+fn passthrough() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_PASSTHROUGH").is_some_and(|v| v == "1"))
+}
+
+/// Completes the command at once: its output block is silence, or the input
+/// block through the command's gains when [`passthrough`] is asked for.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -208,8 +220,34 @@ pub extern "system" fn XDspSubmitCommand(
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     if !command.output.is_null() {
         let samples = (stream.frames * stream.channels) as usize;
-        // SAFETY: the title's output buffer holds one block of the stream.
-        unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        if passthrough() && !command.input.is_null() {
+            let channels = (stream.channels as usize).max(1);
+            let frames = stream.frames as usize;
+            let [from, to] = command.gains;
+            // SAFETY: the title's input and output buffers each hold one
+            // block of the stream, as its description gave its shape.
+            let (input, output) = unsafe {
+                (
+                    std::slice::from_raw_parts(command.input, samples),
+                    std::slice::from_raw_parts_mut(command.output, samples),
+                )
+            };
+            for frame in 0..frames {
+                let gain = if frames > 1 {
+                    let t = frame as f32 / (frames - 1) as f32;
+                    from + (to - from) * t
+                } else {
+                    to
+                };
+                for channel in 0..channels {
+                    let at = frame * channels + channel;
+                    output[at] = input[at] * gain;
+                }
+            }
+        } else {
+            // SAFETY: the title's output buffer holds one block of the stream.
+            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        }
     }
     let status = &mut *stream.status;
     let next = status.submitted.wrapping_add(1);
