@@ -64,6 +64,69 @@ pub(super) const fn glyph(c: u8) -> [u8; 7] {
     }
 }
 
+/// Seven rows of five dots for a character, so the settings menu can be written in
+/// Russian as well (`VICTORY_MENU_LANG=ru`): the capital Cyrillic letters, and [`glyph`]
+/// for everything ASCII. A letter whose shape Latin already has shares its dots.
+#[rustfmt::skip]
+pub(super) const fn glyph_char(c: char) -> [u8; 7] {
+    match c {
+        'А' => glyph(b'A'),
+        'Б' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b11110],
+        'В' => glyph(b'B'),
+        'Г' => [0b11111, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000],
+        'Д' => [0b00111, 0b00101, 0b00101, 0b01001, 0b01001, 0b11111, 0b10001],
+        'Е' => glyph(b'E'),
+        // The two dots share the top row: seven rows leave no room above the letter.
+        'Ё' => [0b01010, 0b11111, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'Ж' => [0b10101, 0b10101, 0b10101, 0b11111, 0b10101, 0b10101, 0b10101],
+        'З' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00001, 0b10001, 0b01110],
+        'И' => [0b10001, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b10001],
+        // As with Ё, the breve shares the top row.
+        'Й' => [0b01010, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b10001],
+        'К' => glyph(b'K'),
+        'Л' => [0b00111, 0b00101, 0b00101, 0b00101, 0b01001, 0b01001, 0b10001],
+        'М' => glyph(b'M'),
+        'Н' => glyph(b'H'),
+        'О' => glyph(b'O'),
+        'П' => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001],
+        'Р' => glyph(b'P'),
+        'С' => glyph(b'C'),
+        'Т' => glyph(b'T'),
+        'У' => [0b10001, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        'Ф' => [0b00100, 0b01110, 0b10101, 0b10101, 0b10101, 0b01110, 0b00100],
+        'Х' => glyph(b'X'),
+        'Ц' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111, 0b00001],
+        'Ч' => [0b10001, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b00001],
+        'Ш' => [0b10101, 0b10101, 0b10101, 0b10101, 0b10101, 0b10101, 0b11111],
+        'Щ' => [0b10101, 0b10101, 0b10101, 0b10101, 0b10101, 0b11111, 0b00001],
+        'Ъ' => [0b11000, 0b01000, 0b01000, 0b01110, 0b01001, 0b01001, 0b01110],
+        'Ы' => [0b10001, 0b10001, 0b10001, 0b11101, 0b10101, 0b10101, 0b11101],
+        'Ь' => [0b10000, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b11110],
+        'Э' => [0b11110, 0b00001, 0b00001, 0b01111, 0b00001, 0b00001, 0b11110],
+        'Ю' => [0b10110, 0b10101, 0b10101, 0b11101, 0b10101, 0b10101, 0b10110],
+        'Я' => [0b01111, 0b10001, 0b10001, 0b01111, 0b00101, 0b01001, 0b10001],
+        // The lower case the menu's own text never uses, for a name typed by hand.
+        'а'..='я' | 'ё' => glyph_char(upper_cyrillic(c)),
+        _ if c.is_ascii() => glyph(c as u8),
+        _ => glyph(b'#'),
+    }
+}
+
+/// The capital of a lower-case Cyrillic letter; anything else unchanged.
+const fn upper_cyrillic(c: char) -> char {
+    match c {
+        'ё' => 'Ё',
+        'а'..='я' => {
+            // SAFETY of the cast: the range is inside the Cyrillic block.
+            match char::from_u32(c as u32 - 0x20) {
+                Some(up) => up,
+                None => c,
+            }
+        }
+        _ => c,
+    }
+}
+
 /// The bytes of a black and a white pixel of a swap chain's format.
 pub(super) fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
     Some(match format {

@@ -33,6 +33,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
+use super::ru;
 use super::{Host, HostList, transition};
 
 const GLYPH: (u32, u32) = (5, 7);
@@ -395,23 +396,29 @@ const fn size(scale: u32) -> (u32, u32) {
     ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
 }
 
-fn lit(lines: &[String], x: u32, y: u32) -> bool {
+/// The lines as characters, so a letter of more than one byte (`ru`) is one cell wide.
+fn cells(lines: &[String]) -> Vec<Vec<char>> {
+    lines.iter().map(|l| l.chars().collect()).collect()
+}
+
+fn lit(lines: &[Vec<char>], x: u32, y: u32) -> bool {
     let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
         return false;
     };
     if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= COLUMNS {
         return false;
     }
-    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
+    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.get((x / CELL.0) as usize)) else {
         return false;
     };
-    (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
+    (super::font::glyph_char(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
 }
 
 fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
     let (width, height) = size(scale);
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
+    let lines = &cells(lines);
     for y in 0..height / scale {
         let top = pitch * (y * scale) as usize;
         for x in 0..width / scale {
@@ -553,8 +560,8 @@ impl Menu {
         let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
         let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         let mut out = vec![
-            "SETTINGS                       F1 OR ESC CLOSES".to_owned(),
-            "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT".to_owned(),
+            ru::say("SETTINGS                       F1 OR ESC CLOSES"),
+            ru::say("UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT"),
             String::new(),
         ];
         for &row in &rows[first..(first + ROWS).min(total)] {
@@ -563,9 +570,9 @@ impl Menu {
                 let value = &self.values[row];
                 let shown = shown_value(item, value);
                 let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
-                format!("{cursor} {:<27} < {shown} >{mark}", item.label)
+                format!("{cursor} {:<27} < {} >{mark}", ru::say(item.label), ru::say(&shown))
             } else {
-                format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
+                format!("{cursor} {}", ru::say(ACTIONS[row - ITEMS.len()]))
             };
             out.push(line.chars().take(COLUMNS as usize).collect());
         }
@@ -593,31 +600,31 @@ impl Menu {
         } else {
             [""; 3]
         };
-        out.extend(about.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.extend(about.iter().map(|l| ru::say(l)));
+        out.push(if self.note.is_empty() { ru::say("* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE") } else { self.note.clone() });
         out.push(REPO.to_owned());
         out
     }
 
     /// The list IMPORT SAVE opens, in the box's lines.
     fn pick_lines(&self) -> Vec<String> {
-        let mut out = vec![PICK_TITLE.to_owned(), PICK_HELP.to_owned(), String::new()];
+        let mut out = vec![ru::say(PICK_TITLE), ru::say(PICK_HELP), String::new()];
         if self.imports.is_empty() {
-            out.push(PICK_NONE.to_owned());
+            out.push(ru::say(PICK_NONE));
         }
         let rows = ROWS - (out.len() - 3);
         let total = self.imports.len() + 1;
         let first = self.import_at.saturating_sub(rows / 2).min(total.saturating_sub(rows));
         for row in first..(first + rows).min(total) {
             let cursor = if row == self.import_at { '>' } else { ' ' };
-            let name = self.imports.get(row).map_or_else(|| PICK_BACK.to_owned(), |n| shown_name(n));
+            let name = self.imports.get(row).map_or_else(|| ru::say(PICK_BACK), |n| shown_name(n));
             out.push(format!("{cursor} {name}").chars().take(COLUMNS as usize).collect());
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
         }
         out.push(String::new());
-        out.extend(ABOUT_PICK.iter().map(|l| (*l).to_owned()));
+        out.extend(ABOUT_PICK.iter().map(|l| ru::say(l)));
         out.push(if self.note.is_empty() { format!("{} IN SAVES", self.imports.len()) } else { self.note.clone() });
         out.push(REPO.to_owned());
         out

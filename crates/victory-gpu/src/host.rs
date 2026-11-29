@@ -4966,6 +4966,7 @@ pub(crate) mod indirects;
 pub(crate) mod refresh_fast;
 mod font;
 mod menu;
+mod ru;
 mod panel;
 mod place;
 mod send;
